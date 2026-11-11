@@ -69,6 +69,9 @@ td.name small { color: var(--muted); }
 .vals.after { color: var(--ok); }
 .vals .same { color: var(--muted); }
 .chip { display: inline-block; margin-top: 5px; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--warn-bg); color: var(--warn); cursor: pointer; border: 0; font-family: inherit; }
+.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 11px; background: var(--code); color: var(--muted); }
+.fk { font-size: 12px; color: var(--accent); margin-top: 2px; overflow-wrap: anywhere; }
+.linkwarn { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bad-bg); color: var(--bad); }
 .opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .opts > div { width: 150px; }
 .muted { color: var(--muted); }
@@ -139,6 +142,7 @@ const state = {
   connected: false, srcKind: "", tableNames: [], tables: {}, current: "",
   browse: null,
   out: { type: "csv", path: "", if_exists: "fail", host: "", port: "", user: "", password: "", database: "", params: "" },
+  fks: [], notice: "",
   unknown: "fail", unknownTable: "fail", confirm: "", database: "", yaml: "", job: null, imported: null, expanded: {},
 };
 
@@ -210,6 +214,7 @@ async function connect() {
   try {
     const res = await api("POST", "/api/connect", state.src);
     state.connected = true; state.srcKind = res.kind; state.database = res.database || ""; state.confirm = "";
+    state.fks = res.foreign_keys || []; state.notice = "";
     if (state.out.type === "in_place" && !state.database) state.out.type = "sqlite"; state.tableNames = res.tables; state.tables = {}; state.job = null;
     const json = res.kind === "json";
     if (json) state.out.type = (res.suggested_output || "").endsWith(".jsonl") ? "jsonl" : "json";
@@ -218,7 +223,7 @@ async function connect() {
     if (!state.imported || !state.out.path) state.out.path = res.suggested_output || "sanitized.sqlite";
     state.current = res.tables[0] || "";
     state.step = 2;
-    if (state.current) await loadTable(state.current);
+    if (state.current) { await loadTable(state.current); loadLinked(state.current); }
     if (res.tables.length === 1 && state.current) state.tables[state.current].included = true;
   } catch (e) { state.error = e.message; }
   state.busy = false; render();
@@ -231,6 +236,7 @@ async function loadTable(name) {
   const res = await api("GET", "/api/table?name=" + encodeURIComponent(name));
   const t = { name, count: res.count, included: false, date_anchor: [], preview: null,
     columns: res.columns.map((c) => ({ name: c.name, type: c.type, max_len: c.max_len, samples: c.samples || [],
+      key: (res.primary_key || []).includes(c.name),
       suggestion: c.suggestion && c.suggestion.pattern ? c.suggestion : null, pattern: "keep", group: "", options: {} })) };
   const imp = state.imported && state.imported.tables.find((x) => x.name === name || state.imported.tables.length === 1 && state.tableNames.length === 1);
   if (imp) {
@@ -257,33 +263,109 @@ function tableConfig(t) {
   return out;
 }
 
-let previewTimer = null;
 function refreshPreview(t, delay = 0) {
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(async () => {
+  clearTimeout(t.timer);
+  t.timer = setTimeout(async () => {
     try { t.preview = await api("POST", "/api/preview", tableConfig(t)); t.previewError = ""; }
     catch (e) { t.previewError = e.message; }
     if (state.step === 2 && state.current === t.name) render();
   }, delay);
 }
 
-function setPattern(t, c, pattern) {
-  c.pattern = pattern; c.options = {};
-  if (pattern !== "keep") t.included = true;
-  refreshPreview(t); render();
+// ---------- foreign keys ------------------------------------------------------
+//
+// A value is replaced the same way wherever it appears only if the columns
+// holding it use the same pattern. So columns joined by a foreign key are
+// kept on one pattern: choosing it on either end sets it on every column in
+// the chain.
+
+const same = (a, b) => a.table === b.table && a.column === b.column;
+
+// linked returns every column connected to this one through foreign keys,
+// directly or through other columns.
+function linked(table, column) {
+  const start = { table, column }, seen = [start], queue = [start];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const fk of state.fks) {
+      const child = { table: fk.table, column: fk.column }, parent = { table: fk.ref_table, column: fk.ref_column };
+      for (const [a, b] of [[child, parent], [parent, child]])
+        if (same(a, cur) && !seen.some((x) => same(x, b))) { seen.push(b); queue.push(b); }
+    }
+  }
+  return seen.slice(1);
 }
 
-function applySuggestions(t) {
+const sameSettings = (a, b) => a.pattern === b.pattern && JSON.stringify(cleanOptions(a.options)) === JSON.stringify(cleanOptions(b.options));
+function cleanOptions(o) { return Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== "").sort()); }
+
+function valueOnly(c) {
+  return state.meta.value_only.includes(c.pattern) || (c.pattern === "date" && (c.options || {}).consistency === "value");
+}
+
+// matchLinked copies a column's pattern and options to every column linked
+// to it, loading their tables as needed. It returns the names it changed.
+async function matchLinked(t, c) {
+  const changed = [];
+  for (const m of linked(t.name, c.name)) {
+    if (!state.tableNames.includes(m.table)) continue;
+    const lt = await loadTable(m.table);
+    const lc = lt.columns.find((x) => x.name === m.column);
+    if (!lc || sameSettings(lc, c)) continue;
+    lc.pattern = c.pattern; lc.options = { ...c.options };
+    if (c.pattern !== "keep") lt.included = true;
+    refreshPreview(lt);
+    changed.push(m.table + "." + m.column);
+  }
+  return changed;
+}
+
+// loadLinked fetches the tables this one is linked to, so that their
+// patterns can be compared with its own.
+async function loadLinked(name) {
+  const names = new Set();
+  for (const fk of state.fks) {
+    if (fk.table === name) names.add(fk.ref_table);
+    if (fk.ref_table === name) names.add(fk.table);
+  }
+  let loaded = false;
+  for (const n of names) if (n !== name && state.tableNames.includes(n) && !state.tables[n]) {
+    try { await loadTable(n); loaded = true; } catch (e) { /* shown when the table is opened */ }
+  }
+  if (loaded && state.step === 2) render();
+}
+
+async function setPattern(t, c, pattern, keepOptions) {
+  c.pattern = pattern;
+  if (!keepOptions) c.options = {};
+  if (pattern !== "keep") t.included = true;
+  refreshPreview(t);
+  state.notice = "";
+  render();
+  try {
+    const changed = await matchLinked(t, c);
+    if (changed.length) state.notice = "Linked by foreign key, so set to match " + t.name + "." + c.name + ": " + changed.join(", ") + ".";
+  } catch (e) { state.error = e.message; }
+  render();
+}
+
+async function applySuggestions(t) {
+  const set = [];
   for (const c of t.columns)
-    if (c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep") c.pattern = c.suggestion.pattern;
+    if (c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep") { c.pattern = c.suggestion.pattern; set.push(c); }
   if (t.columns.some((c) => c.pattern !== "keep")) t.included = true;
   refreshPreview(t);
+  const changed = [];
+  for (const c of set) if (valueOnly(c)) changed.push(...await matchLinked(t, c));
+  return changed;
 }
 
 async function scanAll() {
-  state.busy = true; state.error = ""; render();
+  state.busy = true; state.error = ""; state.notice = ""; render();
   try {
-    for (const name of state.tableNames) applySuggestions(await loadTable(name));
+    const changed = [];
+    for (const name of state.tableNames) changed.push(...await applySuggestions(await loadTable(name)));
+    if (changed.length) state.notice = "Linked by foreign key, so set to match the other end: " + [...new Set(changed)].join(", ") + ".";
   } catch (e) { state.error = e.message; }
   state.busy = false; render();
 }
@@ -304,7 +386,7 @@ function viewColumns() {
       const lt = state.tables[name];
       const n = lt ? lt.columns.filter((c) => c.pattern !== "keep").length : 0;
       return h("div", { class: "t" + (name === state.current ? " on" : ""),
-        onclick: async () => { state.current = name; state.error = ""; try { await loadTable(name); } catch (e) { state.error = e.message; } render(); } },
+        onclick: async () => { state.current = name; state.error = ""; state.notice = ""; try { await loadTable(name); loadLinked(name); } catch (e) { state.error = e.message; } render(); } },
         h("input", { type: "checkbox", checked: lt && lt.included, title: "Include this table in the output", "aria-label": "Include " + name,
           onclick: async (e) => { e.stopPropagation(); const x = await loadTable(name); x.included = e.target.checked; render(); } }),
         h("span", { title: name }, name), n ? h("small", {}, n) : null);
@@ -319,14 +401,34 @@ function viewColumns() {
     const before = t.preview && i !== undefined ? t.preview.before.map((r) => r[i]).filter((v, k) => v !== "" || t.preview.after[k][i] !== "").slice(0, 3) : c.samples.slice(0, 3);
     const afterRows = t.preview && i !== undefined ? t.preview.before.map((r, k) => [r[i], t.preview.after[k][i]]).filter(([b, a]) => b !== "" || a !== "").slice(0, 3) : [];
     const open = state.expanded[t.name + "\u0000" + c.name];
+    const parents = state.fks.filter((f) => f.table === t.name && f.column === c.name);
+    const children = state.fks.filter((f) => f.ref_table === t.name && f.ref_column === c.name);
+    const links = linked(t.name, c.name);
+    // Linked columns whose table is loaded and whose settings differ.
+    const differing = links.map((m) => ({ m, lc: state.tables[m.table] && state.tables[m.table].columns.find((x) => x.name === m.column) }))
+      .filter((x) => x.lc && !sameSettings(x.lc, c));
+    const unavailable = links.filter((m) => !state.tableNames.includes(m.table));
     return h("tr", { class: c.pattern !== "keep" ? "active" : "" },
-      h("td", { class: "name" }, h("b", {}, c.name), h("small", {}, (c.type || "").toLowerCase() + (c.max_len ? "(" + c.max_len + ")" : ""))),
+      h("td", { class: "name" }, h("b", {}, c.name),
+        h("small", {}, (c.type || "").toLowerCase() + (c.max_len ? "(" + c.max_len + ")" : "")),
+        c.key ? h("span", { class: "tag", title: "Part of this table's primary key" }, "key") : null,
+        parents.map((f) => h("div", { class: "fk", title: "Foreign key: values here refer to rows of " + f.ref_table }, "→\u00a0" + f.ref_table + "." + f.ref_column)),
+        children.length ? h("div", { class: "fk", title: "Columns that refer to this one by foreign key:\n" + children.map((f) => f.table + "." + f.column).join("\n") },
+          "←\u00a0" + children.slice(0, 2).map((f) => f.table + "." + f.column).join(", ") + (children.length > 2 ? " +" + (children.length - 2) : "")) : null),
       h("td", {}, h("div", { class: "vals" }, before.length ? before.map((v) => h("div", { title: v }, v)) : h("div", { class: "same" }, "(no values)"))),
       h("td", { style: "min-width:220px" }, patternSelect(t, c),
         c.suggestion && c.pattern === "keep"
           ? h("button", { class: "chip", title: c.suggestion.reason, onclick: () => setPattern(t, c, c.suggestion.pattern) },
               "Looks like: " + patternInfo(c.suggestion.pattern).label + " — use")
           : null,
+        differing.length ? h("div", { class: "linkwarn" },
+          differing.map((x) => x.m.table + "." + x.m.column + " is set to “" + patternInfo(x.lc.pattern).label + "”").join("; ") +
+          ". Linked columns must match or their rows stop lining up. ",
+          h("button", { class: "link", onclick: () => setPattern(t, c, c.pattern, true) }, "Match them to this column")) : null,
+        links.length && c.pattern !== "keep" && !valueOnly(c) ? h("div", { class: "linkwarn" },
+          "This pattern depends on the rest of the row, so the same value would be replaced differently in the linked column. Use one that depends only on the value, such as Scramble.") : null,
+        unavailable.length && c.pattern !== "keep" ? h("div", { class: "linkwarn" },
+          "Linked to " + unavailable.map((m) => m.table + "." + m.column).join(", ") + ", which is not available here and will not be changed.") : null,
         c.pattern !== "keep" ? h("div", { class: "muted", style: "font-size:12px;margin-top:5px" }, p.description, " ",
           h("button", { class: "link", onclick: () => { state.expanded[t.name + "\u0000" + c.name] = !open; render(); } }, open ? "Hide settings" : "Settings")) : null,
         open && c.pattern !== "keep" ? h("div", { class: "opts" },
@@ -335,7 +437,7 @@ function viewColumns() {
             onchange: (e) => { c.group = e.target.value.trim(); refreshPreview(t); } })),
           (p.options || []).map((o) => h("div", {}, h("label", { title: o.description }, o.name),
             h("input", { type: "text", value: c.options[o.name] || "", placeholder: o.default, title: o.description,
-              onchange: (e) => { c.options[o.name] = e.target.value.trim(); refreshPreview(t); } })))) : null),
+              onchange: (e) => { c.options[o.name] = e.target.value.trim(); setPattern(t, c, c.pattern, true); } })))) : null),
       h("td", {}, c.pattern === "keep" ? h("div", { class: "vals same" }, "unchanged")
         : h("div", { class: "vals after" }, afterRows.length ? afterRows.map(([b, a]) => h("div", { class: a === b ? "same" : "", title: a }, a === "" ? "(empty)" : a)) : "…")));
   });
@@ -350,7 +452,13 @@ function viewColumns() {
         h("button", { class: "btn primary", onclick: () => { state.step = 3; render(); buildYAML(); } }, "Next: output")),
       pending.length ? h("p", { class: "note warn" },
         pending.length + (pending.length === 1 ? " column looks" : " columns look") + " like personal data: " + pending.map((c) => c.name).join(", ") + ". ",
-        h("button", { class: "link", onclick: () => { applySuggestions(t); render(); } }, "Select " + (pending.length === 1 ? "it" : "them"))) : null,
+        h("button", { class: "link", onclick: async () => {
+          state.notice = "";
+          try { const ch = await applySuggestions(t); if (ch.length) state.notice = "Linked by foreign key, so set to match the other end: " + [...new Set(ch)].join(", ") + "."; }
+          catch (e) { state.error = e.message; }
+          render();
+        } }, "Select " + (pending.length === 1 ? "it" : "them"))) : null,
+      state.notice ? h("p", { class: "note ok", role: "status" }, state.notice) : null,
       t.previewError ? h("p", { class: "note err" }, t.previewError) : null,
       h("div", { class: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Sample values"), h("th", {}, "Replace with"), h("th", {}, "Result"))),

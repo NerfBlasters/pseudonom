@@ -276,6 +276,13 @@ func cmdScan(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	if ss, ok := src.(*store.SQLSource); ok {
+		if fks, err := ss.ForeignKeys(ctx); err == nil {
+			for _, note := range pipeline.MatchForeignKeys(cfg.Tables, fks) {
+				fmt.Fprintln(os.Stderr, note)
+			}
+		}
+	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}

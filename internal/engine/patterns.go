@@ -254,6 +254,18 @@ func ValueOnly(name string, options map[string]string) bool {
 	return false
 }
 
+// ValueOnlyPatterns lists the patterns for which ValueOnly holds whatever
+// their options.
+func ValueOnlyPatterns() []string {
+	var out []string
+	for _, p := range patterns {
+		if ValueOnly(p.Name, nil) {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
 // IsDate reports whether the pattern moves dates.
 func IsDate(name string) bool { return name == "date" || name == "date_of_birth" }
 

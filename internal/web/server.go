@@ -193,6 +193,9 @@ func (s *server) meta(http.ResponseWriter, *http.Request) (any, error) {
 		"key":       s.keyNote,
 		"cwd":       cwd,
 		"threshold": pipeline.AutoSelectThreshold,
+		// Patterns that give the same value the same replacement in any
+		// column, and so can be used on both ends of a foreign key.
+		"value_only": engine.ValueOnlyPatterns(),
 	}, nil
 }
 
@@ -286,8 +289,12 @@ func (s *server) connect(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 	}
 	database := ""
+	fks := []store.ForeignKey{}
 	if ss, ok := src.(*store.SQLSource); ok {
 		database, _ = ss.DatabaseName(ctx)
+		if found, err := ss.ForeignKeys(ctx); err == nil && found != nil {
+			fks = found
+		}
 		// The marker an in-place run leaves behind is not the user's data.
 		kept := tables[:0]
 		for _, t := range tables {
@@ -297,7 +304,7 @@ func (s *server) connect(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		tables = kept
 	}
-	return map[string]any{"tables": tables, "kind": src.Kind(), "suggested_output": suggest, "database": database}, nil
+	return map[string]any{"tables": tables, "kind": src.Kind(), "suggested_output": suggest, "database": database, "foreign_keys": fks}, nil
 }
 
 func (s *server) source() (store.Source, error) {
@@ -320,7 +327,13 @@ func (s *server) table(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	count, _ := src.Count(r.Context(), name)
-	return map[string]any{"name": name, "columns": infos, "count": count}, nil
+	pk := []string{}
+	if ss, ok := src.(*store.SQLSource); ok {
+		if keys, err := ss.PrimaryKey(r.Context(), name); err == nil && keys != nil {
+			pk = keys
+		}
+	}
+	return map[string]any{"name": name, "columns": infos, "count": count, "primary_key": pk}, nil
 }
 
 func (s *server) preview(_ http.ResponseWriter, r *http.Request) (any, error) {
