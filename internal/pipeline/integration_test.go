@@ -21,6 +21,7 @@ import (
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
 	"github.com/NerfBlasters/pseudonom/internal/data"
+	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/store"
 )
 
@@ -204,7 +205,7 @@ func TestServers(t *testing.T) {
 			if err != nil || len(infos) != 13 || infos[3].Suggestion.Pattern != "email" || infos[0].Type == "" {
 				t.Errorf("inspect: %v %+v", err, infos)
 			}
-			_, before, after, err := Preview(context.Background(), s2, cfg.Tables[1], []byte(key), 2)
+			_, before, after, err := Preview(context.Background(), s2, cfg.Tables[1], engine.New([]byte(key)), 2)
 			if err != nil || len(before) != 2 || before[0][1] != "Alice" || after[0][1] != first.String {
 				t.Errorf("preview: %v %v %v", err, before, after)
 			}

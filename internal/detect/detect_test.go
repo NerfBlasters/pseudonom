@@ -43,3 +43,15 @@ func TestValues(t *testing.T) {
 		t.Errorf("a UUID key column was suggested as %q", got.Pattern)
 	}
 }
+
+// The pattern reference shows these names to users, so each must really be
+// suggested as the pattern it is listed under.
+func TestHintsAreTrue(t *testing.T) {
+	for pattern, h := range Hints {
+		for _, name := range h.Names {
+			if got := Column(name, nil).Pattern; got != pattern {
+				t.Errorf("hint %q is listed under %s but is suggested as %q", name, pattern, got)
+			}
+		}
+	}
+}

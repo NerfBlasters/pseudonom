@@ -31,7 +31,8 @@ type claim [12]byte
 
 // Engine is a keyed, deterministic value mapper. It is safe for concurrent use.
 type Engine struct {
-	key []byte
+	key   []byte
+	lists *data.Lists
 
 	mu     sync.Mutex
 	owners map[string]map[claim]claim
@@ -43,8 +44,16 @@ type Engine struct {
 }
 
 // New returns an engine for the given secret key.
-func New(key []byte) *Engine {
-	return &Engine{key: append([]byte(nil), key...), owners: map[string]map[claim]claim{}}
+func New(key []byte) *Engine { return NewWithLists(key, nil) }
+
+// NewWithLists returns an engine that draws its replacement words from lists
+// rather than the built-in ones. The lists are part of the mapping: the same
+// key with different lists gives different replacements.
+func NewWithLists(key []byte, lists *data.Lists) *Engine {
+	if lists == nil {
+		lists = data.DefaultLists()
+	}
+	return &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
 }
 
 func (e *Engine) seed(ns, input string, attempt int) [32]byte {
@@ -237,8 +246,10 @@ func synthWord(r *rand.Rand, n int) string {
 // poolWord returns a pool word with exactly n letters. Early attempts draw
 // from the pool; later ones synthesize, so the search always terminates with
 // a fresh candidate even after the pool's bucket for that length is used up.
+// A short bucket (a small list of your own, say) is given more draws, since
+// each one is likelier to land on a word that is already taken.
 func poolWord(r *rand.Rand, pool *data.Pool, n, attempt int) string {
-	if bucket := pool.ByLen[n]; len(bucket) > 0 && attempt < 4 {
+	if bucket := pool.ByLen[n]; len(bucket) > 0 && (attempt < 4 || (attempt < 20 && len(bucket) < 200)) {
 		return bucket[r.IntN(len(bucket))]
 	}
 	return synthWord(r, n)

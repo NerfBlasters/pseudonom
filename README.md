@@ -27,7 +27,9 @@ Server. It is one static binary with no runtime dependencies.
 1. **Configure in a browser.** `pseudonom ui` opens a local web page. Pick the
    source, pick tables, look at each column with sample rows, and choose a
    pattern per column. pseudonom suggests patterns for columns that look like
-   personal data; a live preview shows the result.
+   personal data; a live preview shows the result. A **sample run** puts the
+   first rows of every table through the whole config and shows them before
+   and after, without writing anything.
 2. **Export the config.** The page produces a `pseudonom.yaml` that describes
    what to do to which column. It contains no hosts or credentials.
 3. **Run it anywhere.** `pseudonom run -c pseudonom.yaml` applies the config
@@ -125,6 +127,50 @@ gained a column the config has never seen, instead of copying a new field of
 personal data into the sanitized output unreviewed.
 
 Tables that are not listed are not read and not written.
+
+## Word lists
+
+Names, street names and the words that make up company and domain names are
+drawn from lists built into the program:
+
+| List | Used for | Built in |
+| --- | --- | --- |
+| `given` | first names, and the first-name part of emails and usernames | 2,848 U.S. Census first names |
+| `family` | surnames, likewise | 6,000 U.S. Census surnames |
+| `streets` | the name part of a street address | 122 words |
+| `adjectives`, `nouns` | joined to make company and domain words (`bluekite`) | 74 and 79 words |
+| `places` | city and ZIP code replacements | every US ZIP code with its city and state; read-only |
+
+To use your own, say names that suit your users' countries, name the files in
+the config. Paths are looked up from the folder the config file is in.
+
+```yaml
+wordlists:
+  given: wordlists/given.txt
+  family: wordlists/family.txt
+```
+
+A list is a text file with one word per line, made of the letters a to z
+only (words are re-cased to match what they replace, and also end up inside
+email addresses and domain names). Lines starting with `#` are ignored.
+`pseudonom wordlists` lists them and `pseudonom wordlists given` prints one
+as a starting point. In the GUI, the **Word lists** page shows every list
+and lets you edit, upload, download or reset each; a config exported after
+that names the files, and step 3 offers them to save next to it.
+
+Two things to know:
+
+- **The lists are part of the mapping.** The same key with a different list
+  gives different replacements. Change lists before sanitized data is shared,
+  not between runs that have to agree, and commit the list files with the
+  config.
+- **A value is replaced by a word of its own length**, so a list needs words
+  of every common length. Where a length has no words, or they are all taken
+  by other values, a made-up word of that length is used instead. The Word
+  lists page shows how many words there are of each length.
+
+Replacing a name list does not stop the built-in names being recognized as
+names when a full name or an email is taken apart.
 
 ## Connections, credentials and the key
 
@@ -325,6 +371,22 @@ random token that every request must carry, and requests addressed to any
 other hostname are refused, so other sites open in your browser cannot reach
 it. Database details typed into the page are held in memory until you stop
 the program; they are not written to disk or into the exported config.
+
+Besides the three steps, the page has:
+
+- **Sample run** (step 3): reads the first 10 to 500 rows of each selected
+  table, applies the config as a run would, and shows every row before and
+  after, with values that came out unchanged highlighted. The sanitized rows
+  can be saved as CSV. It writes nothing. One difference from a full run: an
+  email, username or hostname in a table with no name columns is matched to
+  the people in the sampled rows only, where a run reads every table's names
+  first.
+- **Patterns**: every pattern with the type of data it is for, a worked
+  example, the column names and values it is suggested for, the word lists it
+  draws on and whether it can be used on keys. Any value can be tried against
+  any pattern.
+- **Word lists**: see [Word lists](#word-lists). Lists edited in the page are
+  held in memory for the session.
 
 ## Limits worth knowing
 

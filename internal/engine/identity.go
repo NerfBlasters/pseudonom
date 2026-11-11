@@ -117,12 +117,12 @@ func isElidedPrefix(toks []token, i int) bool {
 	return sep == "'" || sep == "’" || sep == "`"
 }
 
-func (e *Engine) givenName(v string) string  { return e.nameWords(nsGiven, data.Given, v) }
-func (e *Engine) familyName(v string) string { return e.nameWords(nsFamily, data.Family, v) }
+func (e *Engine) givenName(v string) string  { return e.nameWords(nsGiven, e.lists.Given, v) }
+func (e *Engine) familyName(v string) string { return e.nameWords(nsFamily, e.lists.Family, v) }
 
 // splitFullName assigns each token of a full name to the given or family
 // namespace. It returns one role byte per token: 'g', 'f', or 'k' (keep).
-func splitFullName(toks []token) []byte {
+func (e *Engine) splitFullName(toks []token) []byte {
 	roles := make([]byte, len(toks))
 	var words []int
 	for i, t := range toks {
@@ -164,7 +164,7 @@ func splitFullName(toks []token) []byte {
 	if len(words) == 1 {
 		w := words[0]
 		lc := strings.ToLower(toks[w].text)
-		if !data.Given.Has(lc) && data.Family.Has(lc) {
+		if !e.lists.Given.Has(lc) && e.lists.Family.Has(lc) {
 			roles[w] = 'f'
 		} else {
 			roles[w] = 'g'
@@ -202,14 +202,14 @@ func markParticles(toks []token, roles []byte) []byte {
 
 func (e *Engine) fullName(v string) string {
 	toks := tokenize(v)
-	roles := splitFullName(toks)
+	roles := e.splitFullName(toks)
 	var b strings.Builder
 	for i, t := range toks {
 		switch roles[i] {
 		case 'g':
-			b.WriteString(e.nameToken(nsGiven, data.Given, t.text))
+			b.WriteString(e.nameToken(nsGiven, e.lists.Given, t.text))
 		case 'f':
-			b.WriteString(e.nameToken(nsFamily, data.Family, t.text))
+			b.WriteString(e.nameToken(nsFamily, e.lists.Family, t.text))
 		default:
 			b.WriteString(t.text)
 		}
@@ -231,7 +231,7 @@ func (e *Engine) rowPerson(c *Ctx) person {
 	if !okG || !okF {
 		if full, ok := c.role(RoleFull); ok {
 			toks := tokenize(full)
-			roles := splitFullName(toks)
+			roles := e.splitFullName(toks)
 			var fam strings.Builder
 			for i, t := range toks {
 				if roles[i] == 'g' && !okG && g == "" {
@@ -380,12 +380,12 @@ func (e *Engine) handleWord(word string, p person, keep map[string]bool, preferF
 		return e.mapInjective(nsHandle+":script", word, func(r *rand.Rand, _ int) string {
 			return scrambleString(r, word)
 		})
-	case preferFamily && data.Family.Has(lc):
-		return e.nameToken(nsFamily, data.Family, word)
-	case data.Given.Has(lc):
-		return e.nameToken(nsGiven, data.Given, word)
-	case data.Family.Has(lc):
-		return e.nameToken(nsFamily, data.Family, word)
+	case preferFamily && e.lists.Family.Has(lc):
+		return e.nameToken(nsFamily, e.lists.Family, word)
+	case e.lists.Given.Has(lc):
+		return e.nameToken(nsGiven, e.lists.Given, word)
+	case e.lists.Family.Has(lc):
+		return e.nameToken(nsFamily, e.lists.Family, word)
 	}
 	return styleLike(word, e.mapInjective(nsHandle, lc, func(r *rand.Rand, _ int) string {
 		return synthWord(r, n)
@@ -566,7 +566,7 @@ func (e *Engine) domainStem(label string) string {
 				continue
 			}
 			alias := e.mapInjective(nsDomain, lc, func(r *rand.Rand, attempt int) string {
-				return poolWord(r, data.Compounds, n, attempt)
+				return poolWord(r, e.lists.Compounds, n, attempt)
 			})
 			b.WriteString(styleLike(t.text, alias))
 		case 'D':
@@ -701,7 +701,7 @@ func (e *Engine) company(v string) string {
 				b.WriteString(e.scramble("company:script", t.text))
 			default:
 				alias := e.mapInjective("company", lc, func(r *rand.Rand, attempt int) string {
-					return poolWord(r, data.Compounds, n, attempt)
+					return poolWord(r, e.lists.Compounds, n, attempt)
 				})
 				b.WriteString(styleLike(t.text, alias))
 			}

@@ -258,3 +258,40 @@ func Column(name string, samples []string) Suggestion {
 	}
 	return best
 }
+
+// Hint says in words when a pattern is suggested, for the pattern reference.
+// The column names are examples that the name rules match (a test keeps them
+// honest); Values describes what the sampled values must look like.
+type Hint struct {
+	Names  []string `json:"names,omitempty"`
+	Values string   `json:"values,omitempty"`
+}
+
+// Hints maps a pattern name to when it is suggested. Patterns that are never
+// suggested are absent.
+var Hints = map[string]Hint{
+	"given_name":     {Names: []string{"first_name", "given_name", "fname", "middle_name", "nickname"}},
+	"family_name":    {Names: []string{"last_name", "surname", "family_name", "maiden_name"}},
+	"full_name":      {Names: []string{"name", "full_name", "display_name", "customer_name", "ship_name", "cardholder"}, Values: "two to four words, most of them known first or last names"},
+	"email":          {Names: []string{"email", "e_mail", "email_address", "contact_email"}, Values: "email addresses"},
+	"username":       {Names: []string{"username", "login", "handle", "screen_name", "upn"}},
+	"company":        {Names: []string{"company", "company_name", "organization", "employer"}},
+	"date_of_birth":  {Names: []string{"dob", "date_of_birth", "birth_date", "birthday"}},
+	"phone":          {Names: []string{"phone", "phone_number", "mobile", "cell", "fax"}, Values: "punctuated numbers of 10 to 15 digits"},
+	"street_address": {Names: []string{"street", "address_line_1", "address1", "mailing_address"}, Values: "a number, words and a street type (St, Ave, Rd)"},
+	"city":           {Names: []string{"city", "town", "billing_city"}},
+	"state":          {Names: []string{"state", "province", "region", "state_code"}},
+	"postal_code":    {Names: []string{"zip", "zip_code", "postal_code", "postcode"}},
+	"full_address":   {Names: []string{"address", "billing_address"}, Values: "street, city, state and ZIP in one value"},
+	"ssn":            {Names: []string{"ssn", "social_security_number", "national_id", "tax_id"}, Values: "123-45-6789"},
+	"credit_card":    {Names: []string{"credit_card", "card_number", "cc_number", "pan"}, Values: "13 to 19 digits that pass the Luhn check"},
+	"uuid":           {Values: "UUIDs, but only under a column name that already suggests it; UUID keys are left alone"},
+	"scramble":       {Names: []string{"passport", "license", "account_number", "policy_number", "iban", "vin"}},
+	"ip_address":     {Names: []string{"ip", "ip_address", "client_ip", "remote_addr"}, Values: "IPv4 or IPv6 addresses"},
+	"mac_address":    {Names: []string{"mac", "mac_address"}, Values: "MAC addresses"},
+	"hostname":       {Names: []string{"hostname", "device_name", "computer_name", "fqdn", "domain"}},
+	"url":            {Values: "http and https URLs"},
+	"numeric_noise":  {Names: []string{"salary", "income", "balance"}},
+	"free_text":      {Names: []string{"notes", "comment", "description", "message"}, Values: "longer text in which some values contain an email address, phone number or SSN"},
+	"null":           {Names: []string{"password", "password_hash", "api_key", "access_token", "secret"}},
+}

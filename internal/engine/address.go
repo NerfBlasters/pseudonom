@@ -242,7 +242,7 @@ func (e *Engine) street(v string) string {
 				b.WriteString(e.scramble("street:script", t.text))
 			default:
 				alias := e.mapInjective("street", lc, func(r *rand.Rand, attempt int) string {
-					return poolWord(r, data.Streets, n, attempt)
+					return poolWord(r, e.lists.Streets, n, attempt)
 				})
 				b.WriteString(styleLike(t.text, alias))
 			}

@@ -533,7 +533,7 @@ func (e *Engine) freeText(c *Ctx, v string) string {
 	}
 	if full, ok := c.role(RoleFull); ok {
 		toks := tokenize(full)
-		roles := splitFullName(toks)
+		roles := e.splitFullName(toks)
 		for i, t := range toks {
 			switch roles[i] {
 			case 'g':
