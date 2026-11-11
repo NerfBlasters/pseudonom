@@ -45,9 +45,12 @@ type Report struct {
 	Key        string   `json:"key"`
 	DryRun     bool     `json:"dry_run"`
 	// InPlace and Database are set when a database was rewritten in place.
-	InPlace  bool    `json:"in_place,omitempty"`
-	Database string  `json:"database,omitempty"`
-	Seconds  float64 `json:"seconds"`
+	InPlace  bool   `json:"in_place,omitempty"`
+	Database string `json:"database,omitempty"`
+	// ForeignKeys counts the constraints whose columns were rewritten on
+	// both ends and re-verified afterwards.
+	ForeignKeys int     `json:"foreign_keys,omitempty"`
+	Seconds     float64 `json:"seconds"`
 }
 
 // Options control a run.

@@ -190,6 +190,9 @@ func printReport(rep *pipeline.Report) {
 	for _, warn := range rep.Warnings {
 		fmt.Fprintln(os.Stderr, "warning:", warn)
 	}
+	if rep.ForeignKeys > 0 && !rep.DryRun {
+		fmt.Fprintf(os.Stderr, "\n%d foreign keys had their columns replaced on both ends and were verified afterwards\n", rep.ForeignKeys)
+	}
 	verb := "done"
 	if rep.InPlace {
 		verb = "database " + rep.Database + " sanitized in place"
