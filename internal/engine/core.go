@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
+	"math/bits"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -28,18 +29,24 @@ import (
 // one-character value); the collision is then accepted and counted.
 const maxAttempts = 48
 
-type claim [12]byte
+// claim identifies a value in the engine's tables by a 64-bit keyed hash
+// rather than by the value itself. With ten million values the chance that
+// any two share a hash is about three in a million; if it happens, one value
+// gets its second-choice replacement or, at worst, shares one.
+type claim = uint64
 
 // Engine is a keyed, deterministic value mapper. It is safe for concurrent use.
 type Engine struct {
 	key   []byte
 	lists *data.Lists
 	macs  sync.Pool
+	fpe   fpeKeys
 
 	mu     sync.Mutex
 	owners map[string]map[claim]claim
+	salt   [2]uint64 // keys the hashes behind claims
 	subs   map[string]*Engine
-	memo   map[string]map[claim]string
+	memo   map[string]*memoTable
 	names  map[string]string // see nameToken
 
 	// Collisions counts values for which no unclaimed output was found.
@@ -56,7 +63,10 @@ func NewWithLists(key []byte, lists *data.Lists) *Engine {
 	if lists == nil {
 		lists = data.DefaultLists()
 	}
-	return &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
+	e := &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
+	s := e.seed("claims", "", 0)
+	e.salt = [2]uint64{binary.LittleEndian.Uint64(s[:8]), binary.LittleEndian.Uint64(s[8:16])}
+	return e
 }
 
 // keyed returns a keyed HMAC ready for writing. Keying one costs two hash
@@ -90,11 +100,78 @@ func (e *Engine) rng(ns, input string, attempt int) *rand.Rand {
 	return rand.New(rand.NewChaCha8(e.seed(ns, input, attempt)))
 }
 
-func digest(s string) claim {
-	h := sha256.Sum256([]byte(s))
-	var c claim
-	copy(c[:], h[:])
-	return c
+// digest hashes a value for the claim tables. The hash is keyed, so that
+// it is the same from run to run but cannot be steered by the data.
+func (e *Engine) digest(s string) claim { return hash64(e.salt[0], s) }
+
+// hash64 is a fast 64-bit hash in the style of MurmurHash3. It guards no
+// secret; it only has to spread values evenly.
+func hash64(seed uint64, s string) uint64 {
+	const c1, c2 = 0x87c37b91114253d5, 0x4cf5ad432745937f
+	h := seed ^ uint64(len(s))*0x9e3779b97f4a7c15
+	mix := func(k uint64) {
+		k *= c1
+		k = bits.RotateLeft64(k, 31)
+		k *= c2
+		h ^= k
+		h = bits.RotateLeft64(h, 27)*5 + 0x52dce729
+	}
+	for len(s) >= 8 {
+		mix(uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56)
+		s = s[8:]
+	}
+	if len(s) > 0 {
+		var k uint64
+		for i := 0; i < len(s); i++ {
+			k |= uint64(s[i]) << (8 * i)
+		}
+		mix(k)
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return h
+}
+
+// memoTable remembers a string per value in little space: the strings sit
+// end to end in large blocks, and a map from the value's hash holds where
+// each one starts together with 24 further hash bits to tell values apart.
+type memoTable struct {
+	at     map[uint64]uint64 // hash -> block<<44 | offset<<24 | check
+	blocks [][]byte
+}
+
+const memoBlock = 1 << 20
+
+func (m *memoTable) get(h, check uint64) (string, bool) {
+	ref, ok := m.at[h]
+	if !ok || ref&0xffffff != check&0xffffff {
+		return "", false
+	}
+	b := m.blocks[ref>>44][(ref>>24)&(memoBlock-1):]
+	n, w := binary.Uvarint(b)
+	return string(b[w : w+int(n)]), true
+}
+
+func (m *memoTable) put(h, check uint64, v string) {
+	if _, dup := m.at[h]; dup {
+		return
+	}
+	need := binary.MaxVarintLen32 + len(v)
+	if need > memoBlock {
+		return // absurdly long; simply not remembered
+	}
+	if len(m.blocks) == 0 || len(m.blocks[len(m.blocks)-1])+need > memoBlock {
+		m.blocks = append(m.blocks, make([]byte, 0, memoBlock))
+	}
+	last := len(m.blocks) - 1
+	off := len(m.blocks[last])
+	m.blocks[last] = binary.AppendUvarint(m.blocks[last], uint64(len(v)))
+	m.blocks[last] = append(m.blocks[last], v...)
+	m.at[h] = uint64(last)<<44 | uint64(off)<<24 | check&0xffffff
 }
 
 // pick derives a value from the input with no uniqueness guarantee. Use it
@@ -108,7 +185,7 @@ func (e *Engine) pick(ns, input string, gen func(r *rand.Rand) string) string {
 // called with increasing attempt numbers until it yields an unclaimed value
 // that also differs from the input.
 func (e *Engine) mapInjective(ns, input string, gen func(r *rand.Rand, attempt int) string) string {
-	in := digest(input)
+	in := e.digest(input)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	owned := e.owners[ns]
@@ -126,7 +203,7 @@ func (e *Engine) mapInjective(ns, input string, gen func(r *rand.Rand, attempt i
 		if strings.EqualFold(out, input) {
 			continue
 		}
-		k := digest(strings.ToLower(out))
+		k := e.digest(strings.ToLower(out))
 		owner, taken := owned[k]
 		if !taken {
 			owned[k] = in

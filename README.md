@@ -458,6 +458,44 @@ restore it into a fresh database (or vacuum it and clear its logs), and do
 not pass on earlier backups. Copy mode does not have this problem: only
 sanitized values are ever written to the output.
 
+## Performance
+
+Measured with `scripts/loadtest.sh 1000000`: one million fabricated customers
+(14 columns, 12 of them replaced) and two million orders that repeat their
+customer's email and name, three million rows in all. One 8-core virtual
+machine, with each database server in Docker on the same machine.
+
+| | Copy | In place | Peak memory |
+| --- | --- | --- | --- |
+| CSV (customers only) | 17,900 rows/s | | 293 MB |
+| SQLite | 29,600 rows/s | 23,600 rows/s | 330 MB |
+| PostgreSQL 16 | 19,900 rows/s | 22,900 rows/s | 319 MB |
+| MariaDB 11 | 24,300 rows/s | 20,800 rows/s | 320 MB |
+| SQL Server 2022 | 21,000 rows/s | 22,700 rows/s | 315 MB |
+
+So a run of this shape takes roughly a minute per million rows. After every
+run the script checks that each order still carries its customer's email,
+that no original email is left, and that copy mode and in-place mode
+produced the same rows.
+
+What to expect on your own data:
+
+- **Time** is spent mostly on the replacements themselves, one core's worth.
+  Wide tables with many replaced columns are slower per row; tables that are
+  mostly `keep` are faster. That machine did not expose the CPU's SHA
+  instructions, so hardware that does should do better.
+- **Memory** grows with the number of distinct emails, usernames and
+  hostnames (about 150 bytes each here), plus distinct names and words.
+  Uniqueness of those is tracked for the whole run, and replacements that
+  were rebuilt from a name are remembered for other tables. Phone, SSN,
+  card, UUID and other number-like patterns keep nothing.
+- **In-place updates** are sent many rows at a time. If a server rejects
+  that form for a table (an unusual column type, say), the table is updated
+  one row per statement instead, which is around ten times slower; the
+  report says when this happened and why.
+- A **learning pass** reads every table that has both names and emails,
+  usernames or hostnames once before anything is written.
+
 ## Limits worth knowing
 
 - **Suggestions are not a guarantee.** Auto-detection uses column names and a
@@ -478,9 +516,8 @@ sanitized values are ever written to the output.
 - **Not copied** in copy mode: views, triggers, sequences' current values,
   and (outside SQLite to SQLite) constraints and indexes. In-place mode
   keeps all of them.
-- **Memory** grows with the number of distinct names, emails and similar
-  values, because uniqueness is tracked for the whole run. This has not been
-  measured on very large databases yet.
+- **Memory** grows with the number of distinct emails, usernames and names;
+  see [Performance](#performance). Tested to three million rows, not beyond.
 - **JSON keys containing `.`** or ending in `[]` cannot be addressed.
 
 ## Development

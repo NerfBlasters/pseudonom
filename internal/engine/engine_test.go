@@ -458,3 +458,124 @@ func TestShortBucketsAreToppedUpWithJoinedWords(t *testing.T) {
 		t.Errorf("a five-letter word was joined from parts: %q", w)
 	}
 }
+
+// Phone, SSN and card numbers are permuted rather than looked up, so they
+// must stay distinct and valid without the engine remembering anything.
+func TestDigitPatternsAreStatelessPermutations(t *testing.T) {
+	e := eng()
+	seen := map[string]string{}
+	distinct := func(kind, in, out string) {
+		t.Helper()
+		if prev, dup := seen[kind+out]; dup && prev != in {
+			t.Fatalf("%s: %q and %q both became %q", kind, prev, in, out)
+		}
+		seen[kind+out] = in
+	}
+	same := 0
+	for i := 0; i < 20000; i++ {
+		ssn := fmt.Sprintf("%03d-%02d-%04d", 1+i%899, 1+i%99, 1+i%9999)
+		out := e.ssn(ssn)
+		distinct("ssn", ssn, out)
+		ok := !strings.HasPrefix(out, "000") && !strings.HasPrefix(out, "666") && out[0] != '9' && out[4:6] != "00" && out[7:] != "0000"
+		if in := !strings.HasPrefix(ssn, "666"); in != ok || len(out) != 11 {
+			t.Fatalf("ssn %q -> %q: an allowed number must stay allowed and an impossible one impossible", ssn, out)
+		}
+		phone := fmt.Sprintf("(312) %03d-%04d", 200+i%800, i%10000)
+		po := e.phone(phone)
+		distinct("phone", phone, po)
+		if !strings.HasPrefix(po, "(312) ") || po[6] < '2' || len(po) != len(phone) {
+			t.Fatalf("phone %q -> %q", phone, po)
+		}
+		body := fmt.Sprintf("411111%09d", i*7919)
+		card := body + string(luhnCheckDigit(body))
+		co := e.creditCard(card)
+		distinct("card", card, co)
+		if !luhnValid(co) || !strings.HasPrefix(co, "411111") {
+			t.Fatalf("card %q -> %q is not a valid card of the same issuer", card, co)
+		}
+		if out == ssn || po == phone || co == card {
+			same++
+		}
+	}
+	if same > 2 {
+		t.Errorf("%d values came out unchanged", same)
+	}
+	// Impossible and invalid numbers keep that property.
+	for _, bad := range []string{"000-12-3456", "666-12-3456", "912-12-3456", "123-00-4567", "123-45-0000"} {
+		out := e.ssn(bad)
+		if out == bad || !(strings.HasPrefix(out, "000") || strings.HasPrefix(out, "666") || out[0] == '9' || out[4:6] == "00" || out[7:] == "0000") {
+			t.Errorf("impossible SSN %q became %q", bad, out)
+		}
+	}
+	if out := e.creditCard("4111 1111 1111 1112"); luhnValid(digitsOnly(out)) || out == "4111 1111 1111 1112" {
+		t.Errorf("an invalid card number became %q", out)
+	}
+	if out := e.phone("312-155-0142"); out[4] > '1' { // an exchange starting with 1 is not a real one, and stays so
+		t.Errorf("odd phone became %q", out)
+	}
+	// A second engine with the same key agrees whatever order it sees values in.
+	a, b := eng(), eng()
+	b.ssn("123-45-6789")
+	b.phone("(312) 555-0199")
+	if a.ssn("078-05-1120") != b.ssn("078-05-1120") || a.phone("(312) 555-0142") != b.phone("(312) 555-0142") {
+		t.Error("results depend on what was seen before")
+	}
+	for _, ns := range []string{"ssn", "phone", "card"} {
+		if len(e.owners[ns]) != 0 {
+			t.Errorf("%s still keeps %d entries of state", ns, len(e.owners[ns]))
+		}
+	}
+}
+
+func TestMemoTableAndHash(t *testing.T) {
+	m := &memoTable{at: map[uint64]uint64{}}
+	long := strings.Repeat("x", 300)
+	for i := 0; i < 50000; i++ {
+		v := fmt.Sprintf("value-%d@example.test", i)
+		if i == 7 {
+			v = long
+		}
+		m.put(uint64(i)*2654435761, uint64(i), v)
+	}
+	if len(m.blocks) < 2 {
+		t.Fatal("expected the strings to spill into a second block")
+	}
+	for _, i := range []int{0, 7, 1234, 49999} {
+		want := fmt.Sprintf("value-%d@example.test", i)
+		if i == 7 {
+			want = long
+		}
+		if got, ok := m.get(uint64(i)*2654435761, uint64(i)); !ok || got != want {
+			t.Errorf("entry %d: %q, %v", i, got, ok)
+		}
+	}
+	// The first answer stands, and a different value under the same hash is
+	// told apart by the check bits rather than answered wrongly.
+	m.put(0, 0, "other")
+	if got, _ := m.get(0, 0); got != "value-0@example.test" {
+		t.Errorf("overwritten: %q", got)
+	}
+	if _, ok := m.get(0, 99); ok {
+		t.Error("a value with other check bits was answered")
+	}
+	if _, ok := m.get(123456789, 0); ok {
+		t.Error("an absent value was answered")
+	}
+
+	seen := map[uint64]string{}
+	for i := 0; i < 200000; i++ {
+		s := fmt.Sprintf("user%d@corp.example", i)
+		h := hash64(1, s)
+		if prev, dup := seen[h]; dup {
+			t.Fatalf("%q and %q hash alike", prev, s)
+		}
+		seen[h] = s
+	}
+	if hash64(1, "abc") == hash64(2, "abc") || hash64(1, "abc") == hash64(1, "abd") || hash64(1, "") == hash64(1, "\x00") {
+		t.Error("hash64 ignores its seed or input")
+	}
+	// The same key gives the same hashes, so runs agree with each other.
+	if eng().digest("a@b.example") != eng().digest("a@b.example") {
+		t.Error("claims differ between engines with one key")
+	}
+}

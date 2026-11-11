@@ -467,8 +467,13 @@ func (e *Engine) unique(ns, input, natural string, vary func(r *rand.Rand, attem
 // that have name columns before it writes anything, which makes the result
 // independent of table order.
 func (e *Engine) recall(ns, v string) (string, bool) {
+	lc := strings.ToLower(v)
 	e.mu.Lock()
-	out, ok := e.memo[ns][digest(strings.ToLower(v))]
+	var out string
+	var ok bool
+	if m := e.memo[ns]; m != nil {
+		out, ok = m.get(hash64(e.salt[0], lc), hash64(e.salt[1], lc))
+	}
 	e.mu.Unlock()
 	if !ok {
 		return "", false
@@ -483,18 +488,16 @@ func (e *Engine) recall(ns, v string) (string, bool) {
 }
 
 func (e *Engine) remember(ns, v, out string) {
+	lc := strings.ToLower(v)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.memo == nil {
-		e.memo = map[string]map[claim]string{}
+		e.memo = map[string]*memoTable{}
 	}
 	if e.memo[ns] == nil {
-		e.memo[ns] = map[claim]string{}
+		e.memo[ns] = &memoTable{at: map[uint64]uint64{}}
 	}
-	k := digest(strings.ToLower(v))
-	if _, dup := e.memo[ns][k]; !dup {
-		e.memo[ns][k] = out
-	}
+	e.memo[ns].put(hash64(e.salt[0], lc), hash64(e.salt[1], lc), out)
 }
 
 func (e *Engine) username(c *Ctx, v string) string {

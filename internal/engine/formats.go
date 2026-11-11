@@ -34,15 +34,24 @@ func (e *Engine) phone(v string) string {
 		key = digits[1:]
 	}
 	prefix := key[:len(key)-7]
-	mapped := e.mapInjective("phone", key, func(r *rand.Rand, _ int) string {
-		sub := []byte(randDigits(r, 7))
-		if nanp {
-			sub[0] = byte('2' + r.IntN(8)) // exchanges never start with 0 or 1
-		} else if sub[0] == '0' {
-			sub[0] = byte('1' + r.IntN(9))
-		}
-		return prefix + string(sub)
-	})
+	// The seven subscriber digits are permuted, so that no two numbers can
+	// become the same one and nothing has to be remembered. A leading digit
+	// stays on its side of what a real number allows: exchanges never start
+	// with 0 or 1 in North America, nor with 0 elsewhere.
+	lo := 1
+	if nanp {
+		lo = 2
+	}
+	vals := digitVals(key[len(key)-7:])
+	radices := []int{10 - lo, 10, 10, 10, 10, 10, 10}
+	ns, shift := "phone:"+prefix, lo
+	if vals[0] < lo {
+		radices[0], ns, shift = lo, "phone:odd:"+prefix, 0
+	}
+	vals[0] -= shift
+	out := e.permute(ns, radices, vals)
+	out[0] += shift
+	mapped := prefix + digitText(out)
 	return fillDigits(main, digits[:n-7]+mapped[len(mapped)-7:]) + ext
 }
 
@@ -55,14 +64,50 @@ func (e *Engine) ssn(v string) string {
 	if len(digits) != 9 {
 		return e.scramble("ssn:other", v)
 	}
-	mapped := e.mapInjective("ssn", digits, func(r *rand.Rand, _ int) string {
-		area := 1 + r.IntN(899)
-		if area == 666 {
-			area = 667
+	// A number the rules allow (area 001-899 but not 666, group 01-99,
+	// serial 0001-9999) is permuted among the allowed ones; any other stays
+	// among the impossible ones. Either way it is a permutation: no two
+	// numbers can become the same, and nothing has to be remembered.
+	valid := func(d string) (area, group, serial int, ok bool) {
+		area, _ = strconv.Atoi(d[:3])
+		group, _ = strconv.Atoi(d[3:5])
+		serial, _ = strconv.Atoi(d[5:])
+		return area, group, serial, area >= 1 && area <= 899 && area != 666 && group >= 1 && serial >= 1
+	}
+	if area, group, serial, ok := valid(digits); ok {
+		if area > 666 {
+			area--
 		}
-		return fmt.Sprintf("%03d%02d%04d", area, 1+r.IntN(99), 1+r.IntN(9999))
-	})
-	return fillDigits(v, mapped)
+		out := e.permute("ssn", []int{898, 99, 9999}, []int{area - 1, group - 1, serial - 1})
+		if out[0]++; out[0] >= 666 {
+			out[0]++
+		}
+		return fillDigits(v, fmt.Sprintf("%03d%02d%04d", out[0], out[1]+1, out[2]+1))
+	}
+	radices := []int{10, 10, 10, 10, 10, 10, 10, 10, 10}
+	vals := digitVals(digits)
+	for {
+		vals = e.permute("ssn:impossible", radices, vals)
+		if _, _, _, ok := valid(digitText(vals)); !ok {
+			return fillDigits(v, digitText(vals))
+		}
+	}
+}
+
+func digitVals(s string) []int {
+	out := make([]int, len(s))
+	for i := range s {
+		out[i] = int(s[i] - '0')
+	}
+	return out
+}
+
+func digitText(vals []int) string {
+	b := make([]byte, len(vals))
+	for i, v := range vals {
+		b[i] = byte('0' + v)
+	}
+	return string(b)
 }
 
 func luhnCheckDigit(body string) byte {
@@ -96,16 +141,19 @@ func (e *Engine) creditCard(v string) string {
 	if n < 12 || n > 19 {
 		return e.scramble("card:other", v)
 	}
-	valid := luhnValid(digits)
-	mapped := e.mapInjective("card", digits, func(r *rand.Rand, _ int) string {
-		body := digits[:6] + randDigits(r, n-7)
-		check := luhnCheckDigit(body)
-		if !valid {
-			check = byte('0' + (int(check-'0')+1+r.IntN(9))%10)
-		}
-		return body + string(check)
-	})
-	return fillDigits(v, mapped)
+	// The account digits between the issuer prefix and the check digit are
+	// permuted, so no two cards can become the same and nothing has to be
+	// remembered. The check digit keeps its distance from the right one: a
+	// valid number stays valid and an invalid one stays invalid.
+	off := (int(digits[n-1]-'0') - int(luhnCheckDigit(digits[:n-1])-'0') + 10) % 10
+	vals := digitVals(digits[6 : n-1])
+	radices := make([]int, len(vals))
+	for i := range radices {
+		radices[i] = 10
+	}
+	body := digits[:6] + digitText(e.permute("card:"+digits[:6], radices, vals))
+	check := byte('0' + (int(luhnCheckDigit(body)-'0')+off)%10)
+	return fillDigits(v, body+string(check))
 }
 
 // uuid remaps the hex digits and keeps the version and variant nibbles, so

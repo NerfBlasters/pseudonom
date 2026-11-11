@@ -142,21 +142,24 @@ func (t *Target) ReadBatch(ctx context.Context, table string, cols []Column, key
 			where.WriteByte('(')
 			for j := 0; j < i; j++ {
 				args = append(args, after[j])
-				fmt.Fprintf(&where, "%s = %s AND ", t.d.quote(keys[j]), t.d.placeholder(len(args)))
+				fmt.Fprintf(&where, "src.%s = %s AND ", t.d.quote(keys[j]), t.d.placeholder(len(args)))
 			}
 			args = append(args, after[i])
-			fmt.Fprintf(&where, "%s > %s)", t.d.quote(keys[i]), t.d.placeholder(len(args)))
+			fmt.Fprintf(&where, "src.%s > %s)", t.d.quote(keys[i]), t.d.placeholder(len(args)))
 		}
 	}
 	order := make([]string, len(keys))
 	for i, k := range keys {
-		order[i] = t.d.quote(k)
+		// Qualified, so that it names the table's indexed column and not a
+		// selected expression of the same name: SQLite would otherwise sort
+		// the whole table again for every batch.
+		order[i] = "src." + t.d.quote(k)
 	}
 	head, tail := "SELECT ", fmt.Sprintf(" LIMIT %d", n)
 	if t.d.kind == config.MSSQL {
 		head, tail = fmt.Sprintf("SELECT TOP %d ", n), ""
 	}
-	q := head + strings.Join(list, ", ") + " FROM " + t.d.table(table) + where.String() + " ORDER BY " + strings.Join(order, ", ") + tail
+	q := head + strings.Join(list, ", ") + " FROM " + t.d.table(table) + " AS src" + where.String() + " ORDER BY " + strings.Join(order, ", ") + tail
 	rows, err := t.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, t.conn.redact(err)
