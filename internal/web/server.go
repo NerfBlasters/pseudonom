@@ -205,10 +205,25 @@ type entry struct {
 	Kind string `json:"kind,omitempty"`
 }
 
-// browse lists directories and data files so a file can be picked without
-// typing its path.
+// expandHome turns a leading ~ into the user's home directory, as a shell
+// would have before the path ever reached a program.
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[1:])
+		}
+	}
+	return p
+}
+
+// browse lists the folders and data files at a path, so a file can be picked
+// without typing all of it. The path may be unfinished: for "/data/cu" it
+// lists what in /data starts with "cu". Names starting with a dot are left
+// out unless hidden=1 or the unfinished part itself starts with a dot.
 func (s *server) browse(_ http.ResponseWriter, r *http.Request) (any, error) {
-	dir := r.URL.Query().Get("dir")
+	raw := r.URL.Query().Get("path")
+	showHidden := r.URL.Query().Get("hidden") == "1"
+	dir := expandHome(raw)
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
@@ -216,25 +231,46 @@ func (s *server) browse(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	prefix := ""
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		// Not a folder: treat the last part as the start of a name.
+		dir, prefix = filepath.Dir(dir), filepath.Base(dir)
+		if strings.HasSuffix(raw, "/") {
+			return nil, fmt.Errorf("there is no folder %s", raw)
+		}
+	}
 	items, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("there is no folder %s", dir)
+		}
+		if os.IsPermission(err) {
+			return nil, fmt.Errorf("you do not have permission to read %s", dir)
+		}
 		return nil, err
 	}
 	out := []entry{}
+	hidden := 0
 	for _, it := range items {
-		if strings.HasPrefix(it.Name(), ".") {
+		name := it.Name()
+		if prefix != "" && !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
 			continue
 		}
 		isDir := it.IsDir()
 		if !isDir && it.Type()&os.ModeSymlink != 0 {
-			if st, err := os.Stat(filepath.Join(dir, it.Name())); err == nil {
+			if st, err := os.Stat(filepath.Join(dir, name)); err == nil {
 				isDir = st.IsDir()
 			}
 		}
-		kind := store.KindFromPath(it.Name())
-		if isDir || kind != "" {
-			out = append(out, entry{Name: it.Name(), Dir: isDir, Kind: kind})
+		kind := store.KindFromPath(name)
+		if !isDir && kind == "" {
+			continue
 		}
+		if strings.HasPrefix(name, ".") && !showHidden && !strings.HasPrefix(prefix, ".") {
+			hidden++
+			continue
+		}
+		out = append(out, entry{Name: name, Dir: isDir, Kind: kind})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {
@@ -242,7 +278,7 @@ func (s *server) browse(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
-	return map[string]any{"dir": dir, "parent": filepath.Dir(dir), "entries": out}, nil
+	return map[string]any{"dir": dir, "parent": filepath.Dir(dir), "prefix": prefix, "entries": out, "hidden": hidden}, nil
 }
 
 func decode(r *http.Request, v any) error {
@@ -260,6 +296,16 @@ func (s *server) connect(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	if config.IsFile(c.Type) && c.Path == "" {
 		return nil, fmt.Errorf("choose a file")
+	}
+	if config.IsFile(c.Type) {
+		// The page gets the full path back, so that an exported config
+		// does not depend on who runs it.
+		if abs, err := filepath.Abs(expandHome(c.Path)); err == nil {
+			c.Path = abs
+		}
+		if st, err := os.Stat(c.Path); err == nil && st.IsDir() {
+			return nil, fmt.Errorf("%s is a folder; choose a file inside it", c.Path)
+		}
 	}
 	if config.IsServer(c.Type) && c.Host == "" && c.DSN == "" {
 		return nil, fmt.Errorf("enter a host")
@@ -304,7 +350,7 @@ func (s *server) connect(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		tables = kept
 	}
-	return map[string]any{"tables": tables, "kind": src.Kind(), "suggested_output": suggest, "database": database, "foreign_keys": fks}, nil
+	return map[string]any{"tables": tables, "kind": src.Kind(), "suggested_output": suggest, "database": database, "foreign_keys": fks, "path": c.Path}, nil
 }
 
 func (s *server) source() (store.Source, error) {
@@ -417,6 +463,7 @@ func (s *server) run(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if config.IsFile(out.Type) && out.Path == "" {
 		out.Path = body.Config.Output.Path
 	}
+	out.Path = expandHome(out.Path)
 	go func() {
 		rep, err := pipeline.Run(context.Background(), &body.Config, pipeline.Options{
 			Key: s.key, Source: &srcConn, Output: &out, DryRun: body.DryRun,
