@@ -1,0 +1,10 @@
+[
+  {"id": 1, "user": {"firstName": "Alice", "lastName": "Johnson", "email": "ajohnson@northwind-traders.example", "phones": ["(312) 555-0142", "312-555-0143"]},
+   "addresses": [
+     {"kind": "billing", "street": "1420 W. Maple Ave", "city": "Springfield", "state": "IL", "zip": "62704"},
+     {"kind": "shipping", "street": "9 Elm Court", "city": "San Francisco", "state": "CA", "zip": "94107"}],
+   "lastLoginIp": "203.0.113.7", "active": true, "score": 12.50, "referrer": null},
+  {"id": 2, "user": {"firstName": "Bob", "lastName": "Johnson", "email": "bob@gmail.com", "phones": []},
+   "addresses": [{"kind": "billing", "street": "77 Oak St", "city": "Boston", "state": "MA", "zip": "02108"}],
+   "lastLoginIp": "10.0.0.12", "active": false, "score": 3, "referrer": "ajohnson@northwind-traders.example"}
+]

@@ -1,0 +1,231 @@
+//go:build integration
+
+package pipeline
+
+// These tests need real database servers. scripts/integration.sh starts
+// throwaway ones in Docker and runs them:
+//
+//	scripts/integration.sh
+//
+// Each PSEUDONOM_TEST_* variable is a DSN template with %s where the database
+// name goes. A test is skipped when its variable is unset.
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/data"
+	"github.com/NerfBlasters/pseudonom/internal/store"
+)
+
+type server struct {
+	kind, envVar, adminDB string
+	create                func(db string) string
+	customers, orders     string
+	insert                []string
+}
+
+var servers = []server{
+	{kind: config.Postgres, envVar: "PSEUDONOM_TEST_POSTGRES", adminDB: "postgres",
+		create: func(db string) string { return "CREATE DATABASE " + db },
+		customers: `CREATE TABLE customers (id SERIAL PRIMARY KEY, first_name VARCHAR(40) NOT NULL, last_name VARCHAR(40), email VARCHAR(80) UNIQUE,
+			zip CHAR(5), city VARCHAR(60), state CHAR(2), created_at TIMESTAMPTZ, dob DATE, balance NUMERIC(10,2), uid UUID, active BOOLEAN, avatar BYTEA)`,
+		orders: `CREATE TABLE orders (id INT PRIMARY KEY, customer_email VARCHAR(80), ordered_at TIMESTAMP, total NUMERIC(10,2))`,
+		insert: []string{
+			`INSERT INTO customers (id, first_name, last_name, email, zip, city, state, created_at, dob, balance, uid, active, avatar) VALUES
+			 (1,'Alice','Johnson','ajohnson@northwind.example','62704','Springfield','IL','2021-03-04 10:00:00+00','1984-07-12',1520.75,'3fa85f64-5717-4562-b3fc-2c963f66afa6',true,'\xdeadbeef'),
+			 (2,'Bob','Johnson','bob.johnson@northwind.example','02108','Boston','MA','2021-03-09 11:30:00+00','1979-11-30',-42.10,'7c9e6679-7425-40de-944b-e07fc1f90ae7',false,NULL),
+			 (3,'Cy','Young',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`},
+	},
+	{kind: config.MySQL, envVar: "PSEUDONOM_TEST_MYSQL", adminDB: "mysql",
+		create: func(db string) string { return "CREATE DATABASE " + db + " CHARACTER SET utf8mb4" },
+		customers: `CREATE TABLE customers (id INT AUTO_INCREMENT PRIMARY KEY, first_name VARCHAR(40) NOT NULL, last_name VARCHAR(40), email VARCHAR(80) UNIQUE,
+			zip CHAR(5), city VARCHAR(60), state CHAR(2), created_at DATETIME, dob DATE, balance DECIMAL(10,2), uid CHAR(36), active TINYINT(1), avatar BLOB)`,
+		orders: `CREATE TABLE orders (id INT PRIMARY KEY, customer_email VARCHAR(80), ordered_at DATETIME, total DECIMAL(10,2))`,
+		insert: []string{
+			`INSERT INTO customers (id, first_name, last_name, email, zip, city, state, created_at, dob, balance, uid, active, avatar) VALUES
+			 (1,'Alice','Johnson','ajohnson@northwind.example','62704','Springfield','IL','2021-03-04 10:00:00','1984-07-12',1520.75,'3fa85f64-5717-4562-b3fc-2c963f66afa6',1,x'deadbeef'),
+			 (2,'Bob','Johnson','bob.johnson@northwind.example','02108','Boston','MA','2021-03-09 11:30:00','1979-11-30',-42.10,'7c9e6679-7425-40de-944b-e07fc1f90ae7',0,NULL),
+			 (3,'Cy','Young',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`},
+	},
+	{kind: config.MSSQL, envVar: "PSEUDONOM_TEST_MSSQL", adminDB: "master",
+		create: func(db string) string { return "CREATE DATABASE " + db },
+		customers: `CREATE TABLE customers (id INT IDENTITY(1,1) PRIMARY KEY, first_name NVARCHAR(40) NOT NULL, last_name NVARCHAR(40), email NVARCHAR(80),
+			zip CHAR(5), city NVARCHAR(60), state CHAR(2), created_at DATETIME2, dob DATE, balance DECIMAL(10,2), uid UNIQUEIDENTIFIER, active BIT, avatar VARBINARY(MAX))`,
+		orders: `CREATE TABLE orders (id INT PRIMARY KEY, customer_email NVARCHAR(80), ordered_at DATETIME2, total DECIMAL(10,2))`,
+		insert: []string{
+			`SET IDENTITY_INSERT customers ON;
+			 INSERT INTO customers (id, first_name, last_name, email, zip, city, state, created_at, dob, balance, uid, active, avatar) VALUES
+			 (1,N'Alice',N'Johnson','ajohnson@northwind.example','62704','Springfield','IL','2021-03-04 10:00:00','1984-07-12',1520.75,'3fa85f64-5717-4562-b3fc-2c963f66afa6',1,0xdeadbeef),
+			 (2,N'Bob',N'Johnson','bob.johnson@northwind.example','02108','Boston','MA','2021-03-09 11:30:00','1979-11-30',-42.10,'7c9e6679-7425-40de-944b-e07fc1f90ae7',0,NULL),
+			 (3,N'Cy',N'Young',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+			 SET IDENTITY_INSERT customers OFF`},
+	},
+}
+
+const ordersInsert = `INSERT INTO orders (id, customer_email, ordered_at, total) VALUES
+	(10,'ajohnson@northwind.example','2024-01-10 08:00:00',19.99),(11,'bob.johnson@northwind.example','2024-02-01 09:30:00',250.00),(12,'stranger@elsewhere.example','2024-03-01 00:00:00',1.50)`
+
+func open(t *testing.T, kind, dsn string) *sql.DB {
+	t.Helper()
+	driver := map[string]string{config.Postgres: "pgx", config.MySQL: "mysql", config.MSSQL: "sqlserver"}[kind]
+	if kind == config.MySQL {
+		// The template is a URL; the driver wants its own format.
+		u := strings.TrimPrefix(dsn, "mysql://")
+		cred, rest, _ := strings.Cut(u, "@")
+		host, db, _ := strings.Cut(rest, "/")
+		dsn = cred + "@tcp(" + host + ")/" + db + "?multiStatements=true"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func exec(t *testing.T, db *sql.DB, q string) {
+	t.Helper()
+	if _, err := db.Exec(q); err != nil {
+		t.Fatalf("%v\n%s", err, q)
+	}
+}
+
+func TestServers(t *testing.T) {
+	for _, s := range servers {
+		t.Run(s.kind, func(t *testing.T) {
+			tmpl := os.Getenv(s.envVar)
+			if tmpl == "" {
+				t.Skip(s.envVar + " is not set")
+			}
+			admin := open(t, s.kind, fmt.Sprintf(tmpl, s.adminDB))
+			for _, db := range []string{"psn_src", "psn_out"} {
+				admin.Exec("DROP DATABASE IF EXISTS " + db)
+				exec(t, admin, s.create(db))
+			}
+			srcDSN, outDSN := fmt.Sprintf(tmpl, "psn_src"), fmt.Sprintf(tmpl, "psn_out")
+			src, out := open(t, s.kind, srcDSN), open(t, s.kind, outDSN)
+			for _, db := range []*sql.DB{src, out} {
+				exec(t, db, s.customers)
+				exec(t, db, s.orders)
+			}
+			for _, q := range s.insert {
+				exec(t, src, q)
+			}
+			exec(t, src, ordersInsert)
+
+			cfg := &config.Config{Version: 1, Source: config.Endpoint{Type: s.kind}, Output: config.Endpoint{Type: s.kind},
+				Tables: []config.Table{
+					{Name: "orders", Columns: cols("id", "keep", "customer_email", "email", "ordered_at", "date", "total", "numeric_noise")},
+					{Name: "customers", Columns: cols("id", "keep", "first_name", "given_name", "last_name", "family_name", "email", "email",
+						"zip", "postal_code", "city", "city", "state", "state", "created_at", "date", "dob", "date_of_birth",
+						"balance", "numeric_noise", "uid", "uuid", "active", "keep", "avatar", "keep")},
+				}}
+			getenv := env(map[string]string{"PSEUDONOM_SOURCE_DSN": srcDSN, "PSEUDONOM_OUTPUT_DSN": outDSN})
+			rep, err := Run(context.Background(), cfg, Options{Getenv: getenv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Tables[0].Rows != 3 || rep.Tables[1].Rows != 3 || rep.Collisions != 0 {
+				t.Fatalf("report: %+v", rep)
+			}
+
+			var n int
+			out.QueryRow(`SELECT COUNT(*) FROM orders o JOIN customers c ON c.email = o.customer_email`).Scan(&n)
+			if n != 2 {
+				t.Errorf("%d of 2 orders still join to their customer", n)
+			}
+			var first, last, email, zip, city, state, dob, uid, balance sql.NullString
+			var avatar []byte
+			var active sql.NullBool
+			err = out.QueryRow(`SELECT first_name, last_name, email, zip, city, state, CAST(dob AS CHAR(10)), CAST(uid AS CHAR(36)), CAST(balance AS CHAR(20)), active, avatar FROM customers WHERE id = 1`).
+				Scan(&first, &last, &email, &zip, &city, &state, &dob, &uid, &balance, &active, &avatar)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.String == "Alice" || last.String == "Johnson" || strings.Contains(email.String, "northwind") {
+				t.Errorf("not sanitized: %v %v %v", first, last, email)
+			}
+			if want := strings.ToLower(first.String[:1] + last.String); !strings.HasPrefix(email.String, want+"@") {
+				t.Errorf("email %q is not initial+surname of %s %s", email.String, first.String, last.String)
+			}
+			c := data.USGeo().ByZip[zip.String]
+			if state.String != "IL" || c == nil || c.State != "IL" || !strings.EqualFold(c.Name, strings.TrimSpace(city.String)) || city.String == "Springfield" {
+				t.Errorf("address not coherent: %q, %q %q", city.String, state.String, zip.String)
+			}
+			if !strings.HasPrefix(dob.String, "1984-") || dob.String == "1984-07-12" {
+				t.Errorf("dob = %q", dob.String)
+			}
+			if !regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-b[0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(uid.String) || strings.EqualFold(uid.String, "3fa85f64-5717-4562-b3fc-2c963f66afa6") {
+				t.Errorf("uid = %q", uid.String)
+			}
+			if !regexp.MustCompile(`^\d{4}\.\d{2}$`).MatchString(strings.TrimSpace(balance.String)) || strings.TrimSpace(balance.String) == "1520.75" {
+				t.Errorf("balance = %q", balance.String)
+			}
+			if !active.Bool || string(avatar) != "\xde\xad\xbe\xef" {
+				t.Errorf("kept columns changed: active %v avatar %x", active, avatar)
+			}
+			out.QueryRow(`SELECT COUNT(*) FROM customers WHERE id = 3 AND email IS NULL AND zip IS NULL AND dob IS NULL AND uid IS NULL AND created_at IS NULL`).Scan(&n)
+			if n != 1 {
+				t.Errorf("NULLs did not stay NULL")
+			}
+
+			// The output now has rows: refuse, then replace, then append.
+			if _, err := Run(context.Background(), cfg, Options{Getenv: getenv}); err == nil || !strings.Contains(err.Error(), "already holds") {
+				t.Errorf("second run: %v", err)
+			}
+			cfg.Output.IfExists = "replace"
+			if _, err := Run(context.Background(), cfg, Options{Getenv: getenv}); err != nil {
+				t.Errorf("replace: %v", err)
+			}
+			out.QueryRow(`SELECT COUNT(*) FROM customers`).Scan(&n)
+			if n != 3 {
+				t.Errorf("after replace: %d rows", n)
+			}
+
+			// The inspector the UI and `scan` use works against the server.
+			srcConn, _ := store.ConnFromEnv(cfg.Source, "PSEUDONOM_SOURCE", getenv)
+			s2, err := store.OpenSource(context.Background(), srcConn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+			tables, err := s2.Tables(context.Background())
+			if err != nil || strings.Join(tables, ",") != "customers,orders" {
+				t.Errorf("tables = %v, %v", tables, err)
+			}
+			infos, err := Inspect(context.Background(), s2, "customers")
+			if err != nil || len(infos) != 13 || infos[3].Suggestion.Pattern != "email" || infos[0].Type == "" {
+				t.Errorf("inspect: %v %+v", err, infos)
+			}
+			_, before, after, err := Preview(context.Background(), s2, cfg.Tables[1], []byte(key), 2)
+			if err != nil || len(before) != 2 || before[0][1] != "Alice" || after[0][1] != first.String {
+				t.Errorf("preview: %v %v %v", err, before, after)
+			}
+
+			// A wrong password must not surface in the error.
+			bad := env(map[string]string{"PSEUDONOM_SOURCE_HOST": "127.0.0.1", "PSEUDONOM_SOURCE_PORT": portOf(tmpl),
+				"PSEUDONOM_SOURCE_USER": "nobody", "PSEUDONOM_SOURCE_PASSWORD": "wrong-Passw0rd-xyz", "PSEUDONOM_SOURCE_DATABASE": "psn_src",
+				"PSEUDONOM_SOURCE_PARAMS": map[string]string{config.Postgres: "sslmode=disable", config.MSSQL: "encrypt=disable"}[s.kind],
+				"PSEUDONOM_OUTPUT_DSN":    outDSN})
+			_, err = Run(context.Background(), cfg, Options{Getenv: bad})
+			if err == nil || strings.Contains(err.Error(), "wrong-Passw0rd-xyz") {
+				t.Errorf("bad credentials: %v", err)
+			}
+		})
+	}
+}
+
+func portOf(tmpl string) string {
+	m := regexp.MustCompile(`:(\d+)[/?]`).FindStringSubmatch(tmpl)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}

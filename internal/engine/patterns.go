@@ -1,0 +1,277 @@
+package engine
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Roles let patterns in one row find each other: an email is rebuilt from the
+// row's name columns, a ZIP code from its city and state columns.
+const (
+	RoleGiven  = "given"
+	RoleFamily = "family"
+	RoleFull   = "full"
+	RoleCity   = "city"
+	RoleState  = "state"
+	RoleZip    = "zip"
+)
+
+// Record gives a pattern access to the other values of the record it is
+// working on. Values are the originals, never already-replaced ones.
+type Record interface {
+	// Role returns the value of the column bound to role within group.
+	Role(group, role string) (string, bool)
+}
+
+// Ctx is the per-value context a pattern runs in.
+type Ctx struct {
+	Rec     Record
+	Group   string            // which entity of the row this column belongs to
+	Options map[string]string // per-column options from the config
+	Anchor  string            // stable per-row key shared by the row's date columns
+}
+
+func (c *Ctx) role(role string) (string, bool) {
+	if c == nil || c.Rec == nil {
+		return "", false
+	}
+	v, ok := c.Rec.Role(c.Group, role)
+	if !ok || strings.TrimSpace(v) == "" {
+		return "", false
+	}
+	return v, true
+}
+
+func (c *Ctx) opt(name, def string) string {
+	if c != nil {
+		if v, ok := c.Options[name]; ok && v != "" {
+			return v
+		}
+	}
+	return def
+}
+
+func (c *Ctx) optBool(name string, def bool) bool {
+	b, err := strconv.ParseBool(c.opt(name, ""))
+	if err != nil {
+		return def
+	}
+	return b
+}
+
+func (c *Ctx) optInt(name string, def int) int {
+	n, err := strconv.Atoi(c.opt(name, ""))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+// child is the context for a value embedded in another one; it keeps the
+// record and group but none of the outer column's options.
+func (c *Ctx) child() *Ctx {
+	if c == nil {
+		return &Ctx{}
+	}
+	return &Ctx{Rec: c.Rec, Group: c.Group, Anchor: c.Anchor}
+}
+
+// Option describes a per-column setting a pattern understands.
+type Option struct {
+	Name        string `json:"name"`
+	Default     string `json:"default"`
+	Description string `json:"description"`
+}
+
+// Pattern is one way of replacing a value.
+type Pattern struct {
+	Name        string   `json:"name"`
+	Label       string   `json:"label"`
+	Category    string   `json:"category"`
+	Description string   `json:"description"`
+	Role        string   `json:"role,omitempty"`
+	Options     []Option `json:"options,omitempty"`
+
+	apply func(e *Engine, c *Ctx, v string) string
+}
+
+// Special pattern names handled by the row transformer rather than a function.
+const (
+	Keep = "keep"
+	Null = "null"
+)
+
+var patterns = []Pattern{
+	{Name: Keep, Label: "Keep unchanged", Category: "Basic",
+		Description: "Copy the value through untouched. Use for columns that hold no personal data."},
+
+	{Name: "given_name", Label: "First name", Category: "People", Role: RoleGiven,
+		Description: "Replace with another first name of the same length and case. The same name always maps to the same replacement, in every table.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.givenName(v) }},
+	{Name: "family_name", Label: "Last name", Category: "People", Role: RoleFamily,
+		Description: "Replace with another surname of the same length and case. People who share a surname still share one afterwards. Hyphens, apostrophes and particles (van, de) are kept.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.familyName(v) }},
+	{Name: "full_name", Label: "Full name", Category: "People", Role: RoleFull,
+		Description: "Split into first and last names (\"First Last\" or \"Last, First\") and replace each part consistently with the first-name and last-name patterns. Titles and suffixes are kept.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.fullName(v) }},
+	{Name: "email", Label: "Email address", Category: "People",
+		Description: "Rebuild the address from the row's replacement name, keeping its pattern (jsmith, john.smith, smithj84). The company domain is replaced; public mail providers are kept.",
+		Options:     []Option{{"preserve_public_domains", "true", "Keep gmail.com, outlook.com and other shared providers."}},
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.email(c, v) }},
+	{Name: "username", Label: "Username / login", Category: "People",
+		Description: "Rebuild the login from the row's replacement name when it is derived from it, otherwise replace it word by word. Always unique per original.",
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.username(c, v) }},
+	{Name: "company", Label: "Company name", Category: "People",
+		Description: "Replace the distinctive words and keep legal suffixes (Inc, LLC, Ltd) and punctuation.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.company(v) }},
+	{Name: "date_of_birth", Label: "Date of birth", Category: "People",
+		Description: "Keep the year, so ages stay correct, and move to another day of that year. The original format is kept.",
+		Options:     []Option{{"day_first", "false", "Read 03/04/2020 as 3 April rather than March 4."}},
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.dateOfBirth(c, v) }},
+
+	{Name: "phone", Label: "Phone number", Category: "Contact",
+		Description: "Keep the formatting, country code and area code; replace the subscriber digits.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.phone(v) }},
+	{Name: "street_address", Label: "Street address", Category: "Address",
+		Description: "Replace house and unit numbers and the street name; keep directionals, street type (St, Ave), unit designators and punctuation. Same length as the original.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.street(v) }},
+	{Name: "city", Label: "City", Category: "Address", Role: RoleCity,
+		Description: "Replace with another real city in the same state, of similar length. Uses the row's state and postal code columns.",
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.city(c, v) }},
+	{Name: "state", Label: "State (anchor, kept)", Category: "Address", Role: RoleState,
+		Description: "Kept as-is. Marking the column tells the city and postal code patterns which state the row is in, so the replacement city and ZIP are real ones from that state.",
+		apply:       func(_ *Engine, _ *Ctx, v string) string { return v }},
+	{Name: "postal_code", Label: "ZIP / postal code", Category: "Address", Role: RoleZip,
+		Description: "Replace with a real ZIP code belonging to the row's replacement city. Non-US codes keep their format (letters stay letters, digits stay digits).",
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.postalCode(c, v) }},
+	{Name: "full_address", Label: "Address in one field", Category: "Address",
+		Description: "For \"123 Main St, Springfield, IL 62704\" in a single column: the street, city and ZIP are each replaced and still agree with the state.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.fullAddress(v) }},
+
+	{Name: "ssn", Label: "US Social Security number", Category: "Identifiers",
+		Description: "Replace with another structurally valid SSN in the same punctuation.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.ssn(v) }},
+	{Name: "credit_card", Label: "Payment card number", Category: "Identifiers",
+		Description: "Keep the issuer prefix, length and separators; replace the account digits. Luhn-valid numbers stay valid.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.creditCard(v) }},
+	{Name: "uuid", Label: "UUID / hex identifier", Category: "Identifiers",
+		Description: "Remap hex digits, keeping dashes, case and the UUID version. Consistent across tables, so keys still join.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.uuid(v) }},
+	{Name: "scramble", Label: "Scramble (keep format)", Category: "Identifiers",
+		Description: "Generic format-preserving replacement: letters become letters of the same case, digits become digits, everything else stays. Good for account numbers, licence plates, policy IDs.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.scramble("scramble", v) }},
+	{Name: "token", Label: "Opaque token", Category: "Identifiers",
+		Description: "Replace with a keyed hex digest. The value stays joinable but keeps nothing of its original form.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.token(v) }},
+
+	{Name: "ip_address", Label: "IP address", Category: "Network",
+		Description: "Replace IPv4 and IPv6 addresses. Private ranges stay private, public stay public, CIDR suffixes are kept.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.ip(v) }},
+	{Name: "mac_address", Label: "MAC address", Category: "Network",
+		Description: "Keep the vendor prefix and separators; replace the device part.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.mac(v) }},
+	{Name: "hostname", Label: "Hostname / domain", Category: "Network",
+		Description: "Replace the organization's domain and machine names; keep the public suffix (.com, .co.uk) and generic labels (www, mail).",
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.hostname(c, v) }},
+	{Name: "url", Label: "URL", Category: "Network",
+		Description: "Replace the host and scramble credentials and query values. The path is kept.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.url(v) }},
+
+	{Name: "date", Label: "Date / timestamp", Category: "Values",
+		Description: "Shift by a few days. All date columns in a row move together, so intervals and ordering are preserved. Time of day and format are kept.",
+		Options: []Option{
+			{"max_days", "30", "Largest shift, in days, in either direction."},
+			{"consistency", "row", "\"row\": one shift per row. \"value\": the same date always shifts the same way."},
+			{"day_first", "false", "Read 03/04/2020 as 3 April rather than March 4."},
+		},
+		apply: func(e *Engine, c *Ctx, v string) string { return e.date(c, v) }},
+	{Name: "numeric_noise", Label: "Number (add noise)", Category: "Values",
+		Description: "Move the number by a small random percentage, keeping sign, decimal places and any currency symbol. For salaries, balances, amounts.",
+		Options:     []Option{{"percent", "10", "Largest change, as a percentage."}},
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.numericNoise(c, v) }},
+	{Name: "free_text", Label: "Free text", Category: "Values",
+		Description: "Best effort for notes and comments: replaces emails, URLs, IPs, SSNs, card and phone numbers found in the text, plus the names from the row's own name columns. Other names are not detected.",
+		apply:       func(e *Engine, c *Ctx, v string) string { return e.freeText(c, v) }},
+	{Name: "mask", Label: "Mask with asterisks", Category: "Basic",
+		Description: "Replace every letter and digit with *. Keeps length and basic punctuation only.",
+		apply:       func(e *Engine, _ *Ctx, v string) string { return e.mask(v) }},
+	{Name: "fixed", Label: "Fixed value", Category: "Basic",
+		Description: "Replace every value with the same constant.",
+		Options:     []Option{{"value", "", "The constant to write."}},
+		apply:       func(_ *Engine, c *Ctx, _ string) string { return c.opt("value", "") }},
+	{Name: Null, Label: "Set to NULL", Category: "Basic",
+		Description: "Discard the value entirely (NULL in databases, null in JSON, empty in CSV)."},
+}
+
+var byName = func() map[string]*Pattern {
+	m := map[string]*Pattern{}
+	for i := range patterns {
+		m[patterns[i].Name] = &patterns[i]
+	}
+	return m
+}()
+
+// Patterns lists every pattern in display order.
+func Patterns() []Pattern { return append([]Pattern(nil), patterns...) }
+
+// Lookup returns the named pattern.
+func Lookup(name string) (*Pattern, bool) {
+	p, ok := byName[name]
+	return p, ok
+}
+
+// Names returns the pattern names, sorted.
+func Names() []string {
+	out := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		out = append(out, p.Name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// LearnsFromRow reports whether the pattern's result depends on the name
+// columns of its row, so that tables with names must be read first.
+func LearnsFromRow(name string) bool {
+	return name == "email" || name == "username" || name == "hostname"
+}
+
+// IsDate reports whether the pattern moves dates.
+func IsDate(name string) bool { return name == "date" || name == "date_of_birth" }
+
+// Apply runs the named pattern on one non-empty string value. Keep and Null
+// are the caller's responsibility.
+func (e *Engine) Apply(name string, c *Ctx, v string) string {
+	p, ok := byName[name]
+	if !ok || p.apply == nil {
+		return v
+	}
+	if strings.TrimSpace(v) == "" {
+		return v
+	}
+	if c == nil {
+		c = &Ctx{}
+	}
+	if ns := c.opt("namespace", ""); ns != "" {
+		// A namespace separates this column's mapping from other columns
+		// using the same pattern.
+		return p.apply(e.sub(ns), c, v)
+	}
+	return p.apply(e, c, v)
+}
+
+// sub returns the engine for a namespace: an independent key and claim
+// table, created once so its mappings stay injective for the whole run.
+func (e *Engine) sub(ns string) *Engine {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.subs == nil {
+		e.subs = map[string]*Engine{}
+	}
+	if e.subs[ns] == nil {
+		s := e.seed("namespace", ns, 0)
+		e.subs[ns] = New(s[:])
+	}
+	return e.subs[ns]
+}

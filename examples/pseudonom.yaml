@@ -1,0 +1,35 @@
+# Example config for examples/customers.csv. From the repository root:
+#
+#   PSEUDONOM_KEY=$(pseudonom keygen) pseudonom run -c examples/pseudonom.yaml
+#
+# It contains no hosts or credentials; see the README for the environment
+# variables a database source or output reads.
+version: 1
+source:
+  type: csv
+  path: examples/customers.csv
+output:
+  type: csv
+  path: examples/customers.sanitized.csv
+  if_exists: replace
+tables:
+  - name: customers
+    columns:
+      - {name: id, pattern: keep}
+      - {name: first_name, pattern: given_name}
+      - {name: last_name, pattern: family_name}
+      - {name: email, pattern: email}
+      - {name: phone, pattern: phone}
+      - {name: street, pattern: street_address}
+      - {name: city, pattern: city}
+      - {name: state, pattern: state}
+      - {name: zip, pattern: postal_code}
+      - {name: dob, pattern: date_of_birth}
+      - {name: ssn, pattern: ssn}
+      - {name: card_number, pattern: credit_card}
+      - {name: signup_date, pattern: date}
+      - {name: last_login, pattern: date}
+      - name: balance
+        pattern: numeric_noise
+        options: {percent: "5"}
+      - {name: notes, pattern: free_text}

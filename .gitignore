@@ -1,0 +1,18 @@
+# Build output
+/pseudonom
+/dist/
+
+# Never commit data or secrets. Sanitized output is still derived from real
+# data; the key is what makes replacements reproducible, and reversible by
+# anyone who also holds the originals.
+*.sanitized.*
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.*
+pseudonom-report.json
+
+# The fabricated examples are the only data files that belong here.
+!/examples/*.csv
+!/examples/*.json

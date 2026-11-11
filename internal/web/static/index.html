@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pseudonom</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #fff; --ink: #1c2330; --muted: #667085; --line: #dfe3ea;
+  --accent: #2f6fed; --accent-ink: #fff; --soft: #eef3fe; --ok: #18794e; --ok-bg: #e6f4ec;
+  --warn: #9a6700; --warn-bg: #fff4d6; --bad: #b42318; --bad-bg: #fdeceb; --code: #f1f3f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --panel: #1b2029; --ink: #e6e9ef; --muted: #98a2b3; --line: #2c3340;
+    --accent: #6b9bff; --accent-ink: #0d1220; --soft: #1f2a44; --ok: #5fd19a; --ok-bg: #153325;
+    --warn: #f0c35c; --warn-bg: #3a2f10; --bad: #ff8a80; --bad-bg: #3b1a18; --code: #232a35;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 20px; padding: 12px 24px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 17px; margin: 0; letter-spacing: -.01em; }
+nav { display: flex; gap: 4px; flex: 1; }
+nav button { background: none; border: 0; color: var(--muted); padding: 7px 12px; border-radius: 6px; font: inherit; cursor: pointer; }
+nav button.on { background: var(--soft); color: var(--accent); font-weight: 600; }
+nav button:disabled { opacity: .45; cursor: default; }
+main { max-width: 1280px; margin: 0 auto; padding: 24px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+h2 { font-size: 16px; margin: 0 0 4px; }
+p.lead { color: var(--muted); margin: 0 0 16px; max-width: 75ch; }
+label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+input[type=text], input[type=password], select, textarea {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit;
+}
+textarea { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 260px; background: var(--code); }
+input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.row { display: flex; gap: 8px; align-items: end; margin-bottom: 14px; }
+.row > .grow { flex: 1; }
+button.btn { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
+button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.btn:disabled { opacity: .5; cursor: default; }
+button.link { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 0; }
+.types { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.types button { padding: 8px 14px; border-radius: 20px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; }
+.types button.on { background: var(--soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.note { padding: 9px 12px; border-radius: 6px; margin: 0 0 14px; background: var(--soft); }
+.note.err { background: var(--bad-bg); color: var(--bad); }
+.note.warn { background: var(--warn-bg); color: var(--warn); }
+.note.ok { background: var(--ok-bg); color: var(--ok); }
+.split { display: grid; grid-template-columns: 230px 1fr; gap: 16px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: 1fr; } }
+.tables { padding: 8px; max-height: 75vh; overflow: auto; }
+.tables .t { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.tables .t.on { background: var(--soft); }
+.tables .t span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tables .t small { color: var(--muted); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr.active td { background: color-mix(in srgb, var(--soft) 55%, transparent); }
+td.name { min-width: 130px; }
+td.name b { display: block; overflow-wrap: anywhere; }
+td.name small { color: var(--muted); }
+.vals { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 300px; }
+.vals div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vals.after { color: var(--ok); }
+.vals .same { color: var(--muted); }
+.chip { display: inline-block; margin-top: 5px; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--warn-bg); color: var(--warn); cursor: pointer; border: 0; font-family: inherit; }
+.opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.opts > div { width: 150px; }
+.muted { color: var(--muted); }
+.picker { border: 1px solid var(--line); border-radius: 6px; max-height: 260px; overflow: auto; margin-bottom: 14px; }
+.picker div { padding: 5px 10px; cursor: pointer; }
+.picker div:hover { background: var(--soft); }
+.picker .dir { font-weight: 600; }
+.picker .here { background: var(--code); cursor: default; font: 12px ui-monospace, monospace; }
+progress { width: 100%; height: 8px; }
+.bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.bar .grow { flex: 1; }
+code { background: var(--code); padding: 1px 5px; border-radius: 4px; font: 12px ui-monospace, monospace; }
+.hide { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>pseudonom</h1>
+  <nav id="nav"></nav>
+  <button class="btn" id="loadBtn" title="Continue from a config file you exported earlier">Load config…</button>
+  <input type="file" id="loadFile" class="hide" accept=".yaml,.yml">
+</header>
+<main id="main"></main>
+<script>
+"use strict";
+const token = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+
+// h builds DOM nodes. Text always goes in as text nodes, never as markup, so
+// values read from the user's data cannot inject anything into the page.
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (k === "value") el.value = v;
+    else if (k === "checked" || k === "disabled" || k === "selected") el[k] = !!v;
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: { "X-Pseudonom-Token": token, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({ error: "unexpected response from the server" }));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+const KINDS = [
+  ["csv", "CSV file"], ["json", "JSON / JSON Lines file"], ["sqlite", "SQLite file"],
+  ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"],
+];
+const isFile = (k) => ["csv", "json", "jsonl", "sqlite"].includes(k);
+const PORTS = { postgres: "5432", mysql: "3306", mssql: "1433" };
+
+const state = {
+  step: 1, meta: null, error: "", busy: false,
+  src: { type: "csv", path: "", host: "", port: "", user: "", password: "", database: "", params: "" },
+  connected: false, srcKind: "", tableNames: [], tables: {}, current: "",
+  browse: null,
+  out: { type: "csv", path: "", if_exists: "fail", host: "", port: "", user: "", password: "", database: "", params: "" },
+  unknown: "fail", yaml: "", job: null, imported: null, expanded: {},
+};
+
+function patternInfo(name) { return state.meta.patterns.find((p) => p.name === name); }
+
+// ---------- step 1: source ----------------------------------------------------
+
+function viewSource() {
+  const s = state.src;
+  const field = (key, label, type = "text", ph = "") =>
+    h("div", {}, h("label", { for: "src_" + key }, label),
+      h("input", { id: "src_" + key, type, value: s[key], placeholder: ph, autocomplete: "off", spellcheck: "false",
+        oninput: (e) => { s[key] = e.target.value; } }));
+  const body = [];
+  if (isFile(s.type)) {
+    body.push(h("div", { class: "row" },
+      h("div", { class: "grow" }, h("label", { for: "src_path" }, "File path"),
+        h("input", { id: "src_path", type: "text", value: s.path, placeholder: state.meta.cwd + "/…", spellcheck: "false",
+          oninput: (e) => { s.path = e.target.value; },
+          onkeydown: (e) => { if (e.key === "Enter") connect(); } })),
+      h("button", { class: "btn", onclick: () => browse(state.browse ? null : "") }, state.browse ? "Close" : "Browse…")));
+    if (state.browse) {
+      const b = state.browse;
+      body.push(h("div", { class: "picker" },
+        h("div", { class: "here" }, b.dir),
+        h("div", { class: "dir", onclick: () => browse(b.parent) }, "↑ parent folder"),
+        b.entries.filter((e) => e.dir || matchesKind(e.kind, s.type)).map((e) =>
+          h("div", { class: e.dir ? "dir" : "", onclick: () => {
+            const full = b.dir.replace(/\/$/, "") + "/" + e.name;
+            if (e.dir) browse(full); else { s.path = full; state.browse = null; render(); }
+          } }, e.dir ? e.name + "/" : e.name))));
+    }
+  } else {
+    body.push(h("div", { class: "grid" },
+      field("host", "Host", "text", "db.internal"), field("port", "Port", "text", PORTS[s.type]),
+      field("database", "Database"), field("user", "User"), field("password", "Password", "password"),
+      field("params", "Extra parameters", "text", s.type === "postgres" ? "sslmode=require" : s.type === "mssql" ? "encrypt=true" : "tls=true")));
+    body.push(h("p", { class: "note" },
+      "These details stay in this program's memory until you close it. They are never saved, and never written into the config you export: a pipeline supplies its own through environment variables."));
+  }
+  return h("div", { class: "panel" },
+    h("h2", {}, "Where is the data?"),
+    h("p", { class: "lead" }, "The source is only ever read. Sanitized data is written somewhere else, which you choose in step 3."),
+    h("div", { class: "types" }, KINDS.map(([k, label]) =>
+      h("button", { class: s.type === k ? "on" : "", onclick: () => { s.type = k; state.browse = null; render(); } }, label))),
+    body,
+    h("button", { class: "btn primary", disabled: state.busy, onclick: connect }, state.busy ? "Connecting…" : state.connected ? "Reconnect" : "Connect"));
+}
+
+function matchesKind(fileKind, want) {
+  if (want === "json") return fileKind === "json" || fileKind === "jsonl";
+  return fileKind === want;
+}
+
+async function browse(dir) {
+  if (dir === null) { state.browse = null; return render(); }
+  try {
+    const cur = dir || (state.src.path ? state.src.path.replace(/\/[^/]*$/, "") : "");
+    state.browse = await api("GET", "/api/browse?dir=" + encodeURIComponent(cur));
+    state.error = "";
+  } catch (e) {
+    try { state.browse = await api("GET", "/api/browse"); } catch (e2) { state.error = e2.message; }
+  }
+  render();
+}
+
+async function connect() {
+  state.busy = true; state.error = ""; render();
+  try {
+    const res = await api("POST", "/api/connect", state.src);
+    state.connected = true; state.srcKind = res.kind; state.tableNames = res.tables; state.tables = {}; state.job = null;
+    const json = res.kind === "json";
+    if (json) state.out.type = (res.suggested_output || "").endsWith(".jsonl") ? "jsonl" : "json";
+    else if (!state.imported) state.out.type = isFile(state.src.type) ? state.src.type : "sqlite";
+    if (!state.imported || !state.out.path) state.out.path = res.suggested_output || "sanitized.sqlite";
+    state.current = res.tables[0] || "";
+    state.step = 2;
+    if (state.current) await loadTable(state.current);
+    if (res.tables.length === 1 && state.current) state.tables[state.current].included = true;
+  } catch (e) { state.error = e.message; }
+  state.busy = false; render();
+}
+
+// ---------- step 2: columns ---------------------------------------------------
+
+async function loadTable(name) {
+  if (state.tables[name]) return state.tables[name];
+  const res = await api("GET", "/api/table?name=" + encodeURIComponent(name));
+  const t = { name, count: res.count, included: false, date_anchor: [], preview: null,
+    columns: res.columns.map((c) => ({ name: c.name, type: c.type, max_len: c.max_len, samples: c.samples || [],
+      suggestion: c.suggestion && c.suggestion.pattern ? c.suggestion : null, pattern: "keep", group: "", options: {} })) };
+  const imp = state.imported && state.imported.tables.find((x) => x.name === name || state.imported.tables.length === 1 && state.tableNames.length === 1);
+  if (imp) {
+    t.included = true; t.date_anchor = imp.date_anchor || [];
+    for (const c of t.columns) {
+      const ic = imp.columns.find((x) => x.name === c.name);
+      if (ic) { c.pattern = ic.pattern; c.group = ic.group || ""; c.options = ic.options || {}; }
+    }
+  }
+  state.tables[name] = t;
+  refreshPreview(t);
+  return t;
+}
+
+function tableConfig(t) {
+  const out = { name: t.name, columns: t.columns.map((c) => {
+    const col = { name: c.name, pattern: c.pattern };
+    if (c.group) col.group = c.group;
+    const opts = Object.fromEntries(Object.entries(c.options || {}).filter(([, v]) => v !== ""));
+    if (Object.keys(opts).length) col.options = opts;
+    return col;
+  }) };
+  if (t.date_anchor && t.date_anchor.length) out.date_anchor = t.date_anchor;
+  return out;
+}
+
+let previewTimer = null;
+function refreshPreview(t, delay = 0) {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    try { t.preview = await api("POST", "/api/preview", tableConfig(t)); t.previewError = ""; }
+    catch (e) { t.previewError = e.message; }
+    if (state.step === 2 && state.current === t.name) render();
+  }, delay);
+}
+
+function setPattern(t, c, pattern) {
+  c.pattern = pattern; c.options = {};
+  if (pattern !== "keep") t.included = true;
+  refreshPreview(t); render();
+}
+
+function applySuggestions(t) {
+  for (const c of t.columns)
+    if (c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep") c.pattern = c.suggestion.pattern;
+  if (t.columns.some((c) => c.pattern !== "keep")) t.included = true;
+  refreshPreview(t);
+}
+
+async function scanAll() {
+  state.busy = true; state.error = ""; render();
+  try {
+    for (const name of state.tableNames) applySuggestions(await loadTable(name));
+  } catch (e) { state.error = e.message; }
+  state.busy = false; render();
+}
+
+function patternSelect(t, c) {
+  const cats = [];
+  for (const p of state.meta.patterns) if (!cats.includes(p.category)) cats.push(p.category);
+  return h("select", { "aria-label": "Pattern for " + c.name, onchange: (e) => setPattern(t, c, e.target.value) },
+    cats.map((cat) => h("optgroup", { label: cat },
+      state.meta.patterns.filter((p) => p.category === cat).map((p) =>
+        h("option", { value: p.name, selected: p.name === c.pattern }, p.label)))));
+}
+
+function viewColumns() {
+  const t = state.tables[state.current];
+  const side = h("div", { class: "panel tables" },
+    state.tableNames.map((name) => {
+      const lt = state.tables[name];
+      const n = lt ? lt.columns.filter((c) => c.pattern !== "keep").length : 0;
+      return h("div", { class: "t" + (name === state.current ? " on" : ""),
+        onclick: async () => { state.current = name; state.error = ""; try { await loadTable(name); } catch (e) { state.error = e.message; } render(); } },
+        h("input", { type: "checkbox", checked: lt && lt.included, title: "Include this table in the output", "aria-label": "Include " + name,
+          onclick: async (e) => { e.stopPropagation(); const x = await loadTable(name); x.included = e.target.checked; render(); } }),
+        h("span", { title: name }, name), n ? h("small", {}, n) : null);
+    }));
+  if (!t) return h("div", { class: "split" }, side, h("div", { class: "panel" }, "Choose a table."));
+
+  const pending = t.columns.filter((c) => c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep");
+  const idx = t.preview ? Object.fromEntries(t.preview.columns.map((n, i) => [n, i])) : {};
+  const rows = t.columns.map((c) => {
+    const p = patternInfo(c.pattern);
+    const i = idx[c.name];
+    const before = t.preview && i !== undefined ? t.preview.before.map((r) => r[i]).filter((v, k) => v !== "" || t.preview.after[k][i] !== "").slice(0, 3) : c.samples.slice(0, 3);
+    const afterRows = t.preview && i !== undefined ? t.preview.before.map((r, k) => [r[i], t.preview.after[k][i]]).filter(([b, a]) => b !== "" || a !== "").slice(0, 3) : [];
+    const open = state.expanded[t.name + "\u0000" + c.name];
+    return h("tr", { class: c.pattern !== "keep" ? "active" : "" },
+      h("td", { class: "name" }, h("b", {}, c.name), h("small", {}, (c.type || "").toLowerCase() + (c.max_len ? "(" + c.max_len + ")" : ""))),
+      h("td", {}, h("div", { class: "vals" }, before.length ? before.map((v) => h("div", { title: v }, v)) : h("div", { class: "same" }, "(no values)"))),
+      h("td", { style: "min-width:220px" }, patternSelect(t, c),
+        c.suggestion && c.pattern === "keep"
+          ? h("button", { class: "chip", title: c.suggestion.reason, onclick: () => setPattern(t, c, c.suggestion.pattern) },
+              "Looks like: " + patternInfo(c.suggestion.pattern).label + " — use")
+          : null,
+        c.pattern !== "keep" ? h("div", { class: "muted", style: "font-size:12px;margin-top:5px" }, p.description, " ",
+          h("button", { class: "link", onclick: () => { state.expanded[t.name + "\u0000" + c.name] = !open; render(); } }, open ? "Hide settings" : "Settings")) : null,
+        open && c.pattern !== "keep" ? h("div", { class: "opts" },
+          h("div", {}, h("label", {}, "Group"), h("input", { type: "text", value: c.group, placeholder: "e.g. billing",
+            title: "Columns in the same group describe the same person or address",
+            onchange: (e) => { c.group = e.target.value.trim(); refreshPreview(t); } })),
+          (p.options || []).map((o) => h("div", {}, h("label", { title: o.description }, o.name),
+            h("input", { type: "text", value: c.options[o.name] || "", placeholder: o.default, title: o.description,
+              onchange: (e) => { c.options[o.name] = e.target.value.trim(); refreshPreview(t); } })))) : null),
+      h("td", {}, c.pattern === "keep" ? h("div", { class: "vals same" }, "unchanged")
+        : h("div", { class: "vals after" }, afterRows.length ? afterRows.map(([b, a]) => h("div", { class: a === b ? "same" : "", title: a }, a === "" ? "(empty)" : a)) : "…")));
+  });
+
+  return h("div", { class: "split" }, side,
+    h("div", { class: "panel" },
+      h("div", { class: "bar" },
+        h("div", { class: "grow" }, h("h2", {}, t.name),
+          h("span", { class: "muted" }, (t.count >= 0 ? t.count.toLocaleString() + " rows · " : "") + t.columns.length + " columns · " +
+            t.columns.filter((c) => c.pattern !== "keep").length + " will be replaced")),
+        state.tableNames.length > 1 ? h("button", { class: "btn", disabled: state.busy, onclick: scanAll }, state.busy ? "Scanning…" : "Scan all tables") : null,
+        h("button", { class: "btn primary", onclick: () => { state.step = 3; render(); buildYAML(); } }, "Next: output")),
+      pending.length ? h("p", { class: "note warn" },
+        pending.length + (pending.length === 1 ? " column looks" : " columns look") + " like personal data: " + pending.map((c) => c.name).join(", ") + ". ",
+        h("button", { class: "link", onclick: () => { applySuggestions(t); render(); } }, "Select " + (pending.length === 1 ? "it" : "them"))) : null,
+      t.previewError ? h("p", { class: "note err" }, t.previewError) : null,
+      h("div", { class: "scroll" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Sample values"), h("th", {}, "Replace with"), h("th", {}, "Result"))),
+        h("tbody", {}, rows))),
+      h("p", { class: "muted", style: "margin:12px 0 0" }, "Suggestions come from column names and a sample of values. They can miss things: check every column yourself. ",
+        "Replacements shown use " + state.meta.key + ".")));
+}
+
+// ---------- step 3: output ----------------------------------------------------
+
+function buildConfig() {
+  const o = state.out;
+  const cfg = {
+    version: 1,
+    source: { type: state.src.type === "json" && state.srcKind === "json" ? "json" : state.src.type },
+    output: { type: o.type },
+    options: {},
+    tables: Object.values(state.tables).filter((t) => t.included).map(tableConfig),
+  };
+  if (isFile(cfg.source.type)) cfg.source.path = state.src.path;
+  if (isFile(o.type)) cfg.output.path = o.path;
+  if (o.if_exists !== "fail") cfg.output.if_exists = o.if_exists;
+  if (state.unknown !== "fail") cfg.options.on_unknown_column = state.unknown;
+  cfg.tables.sort((a, b) => state.tableNames.indexOf(a.name) - state.tableNames.indexOf(b.name));
+  return cfg;
+}
+
+async function buildYAML() {
+  try { state.yaml = (await api("POST", "/api/export", buildConfig())).yaml; state.error = ""; }
+  catch (e) { state.yaml = ""; state.error = e.message; }
+  render();
+}
+
+function download() {
+  const a = h("a", { href: URL.createObjectURL(new Blob([state.yaml], { type: "text/yaml" })), download: "pseudonom.yaml" });
+  document.body.append(a); a.click(); a.remove();
+}
+
+async function run(dry) {
+  state.error = "";
+  try {
+    const o = state.out;
+    await api("POST", "/api/run", { config: buildConfig(), dry_run: dry,
+      output: { path: o.path, host: o.host, port: o.port, user: o.user, password: o.password, database: o.database, params: o.params } });
+    state.job = { running: true, rows: 0, total: -1, table: "" };
+    poll();
+  } catch (e) { state.error = e.message; }
+  render();
+}
+
+async function poll() {
+  try { state.job = await api("GET", "/api/job"); } catch (e) { state.error = e.message; return render(); }
+  render();
+  if (state.job.running) setTimeout(poll, 400);
+}
+
+function viewOutput() {
+  const o = state.out;
+  const json = state.srcKind === "json";
+  const kinds = json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"]]
+    : [["csv", "CSV file(s)"], ["jsonl", "JSON Lines file(s)"], ["json", "JSON file(s)"], ["sqlite", "SQLite file"],
+       ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"]];
+  const included = Object.values(state.tables).filter((t) => t.included);
+  const field = (key, label, type = "text", ph = "") => h("div", {}, h("label", {}, label),
+    h("input", { type, value: o[key], placeholder: ph, autocomplete: "off", spellcheck: "false",
+      oninput: (e) => { o[key] = e.target.value; }, onchange: buildYAML }));
+  const ext = { csv: ".csv", json: ".json", jsonl: ".jsonl", sqlite: ".sqlite" };
+  const job = state.job;
+  const report = job && job.report;
+  return h("div", {},
+    h("div", { class: "panel" },
+      h("h2", {}, "Where should the sanitized copy go?"),
+      h("p", { class: "lead" }, included.length
+        ? included.length + (included.length === 1 ? " table" : " tables") + " selected: " + included.map((t) => t.name).join(", ") + ". Tables you did not tick are left out of the output entirely."
+        : "No tables are selected yet. Go back and tick at least one."),
+      h("div", { class: "grid" },
+        h("div", {}, h("label", {}, "Output type"),
+          h("select", { onchange: (e) => {
+            const old = ext[o.type]; o.type = e.target.value;
+            if (isFile(o.type) && old && o.path.endsWith(old)) o.path = o.path.slice(0, -old.length) + ext[o.type];
+            buildYAML();
+          } }, kinds.map(([k, label]) => h("option", { value: k, selected: k === o.type }, label)))),
+        h("div", {}, h("label", {}, "If the output already exists"),
+          h("select", { onchange: (e) => { o.if_exists = e.target.value; buildYAML(); } },
+            [["fail", "Stop (safe default)"], ["replace", "Replace it"], ["append", "Append (databases)"]].map(([k, l]) =>
+              h("option", { value: k, selected: k === o.if_exists }, l)))),
+        h("div", {}, h("label", { title: "What a pipeline run does when the source has gained a column this config does not mention" }, "If a new column appears later"),
+          h("select", { onchange: (e) => { state.unknown = e.target.value; buildYAML(); } },
+            [["fail", "Stop the run (safe default)"], ["drop", "Leave it out of the output"], ["keep", "Copy it unchanged"]].map(([k, l]) =>
+              h("option", { value: k, selected: k === state.unknown }, l))))),
+      isFile(o.type)
+        ? h("div", { class: "grid" }, h("div", { style: "grid-column:1/-1" }, h("label", {}, included.length > 1 && o.type !== "sqlite" ? "Output folder (one file per table)" : "Output file"),
+            h("input", { type: "text", value: o.path, spellcheck: "false", oninput: (e) => { o.path = e.target.value; }, onchange: buildYAML })))
+        : [h("div", { class: "grid" }, field("host", "Host"), field("port", "Port", "text", PORTS[o.type]), field("database", "Database"),
+            field("user", "User"), field("password", "Password", "password"), field("params", "Extra parameters")),
+          h("p", { class: "note" }, "The tables must already exist in the output database (create them with your migrations). Used for “Run now” only; not saved in the config.")],
+      h("div", { class: "bar" },
+        h("button", { class: "btn primary", disabled: !included.length || (job && job.running), onclick: () => run(false) }, "Run now"),
+        h("button", { class: "btn", disabled: !included.length || (job && job.running), onclick: () => run(true), title: "Read and transform everything, write nothing" }, "Dry run"),
+        h("span", { class: "muted" }, "or export the config and run it in a pipeline ↓"))),
+    job ? h("div", { class: "panel" },
+      h("h2", {}, job.running ? "Running…" : job.error ? "Run failed" : report && report.dry_run ? "Dry run complete — nothing was written" : "Done"),
+      job.running ? [h("p", { class: "muted" }, (job.table || "starting") + ": " + job.rows.toLocaleString() + (job.total > 0 ? " / " + job.total.toLocaleString() : "") + " rows"),
+        job.total > 0 ? h("progress", { max: job.total, value: job.rows }) : h("progress", {})] : null,
+      job.error ? h("p", { class: "note err" }, job.error) : null,
+      report && !job.error ? [
+        (report.warnings || []).map((w) => h("p", { class: "note warn" }, w)),
+        h("div", { class: "scroll" }, h("table", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Table"), h("th", {}, "Column"), h("th", {}, "Pattern"), h("th", {}, "Replaced"), h("th", {}, "Unchanged"), h("th", {}, "Empty"))),
+          h("tbody", {}, report.tables.flatMap((t) => [
+            h("tr", {}, h("td", {}, h("b", {}, t.name)), h("td", { colspan: "5", class: "muted" }, t.rows.toLocaleString() + " rows" + (t.output ? " → " + t.output : ""))),
+            ...t.columns.filter((c) => c.pattern !== "keep").map((c) => h("tr", {}, h("td", {}), h("td", {}, c.name), h("td", {}, c.pattern),
+              h("td", {}, c.changed.toLocaleString()), h("td", {}, c.unchanged.toLocaleString()), h("td", {}, c.empty.toLocaleString()))),
+          ])))),
+        h("p", { class: "muted", style: "margin:12px 0 0" }, "Finished in " + report.seconds.toFixed(1) + "s using " + report.key + "."),
+      ] : null) : null,
+    h("div", { class: "panel" },
+      h("div", { class: "bar" },
+        h("div", { class: "grow" }, h("h2", {}, "Config for pipelines"),
+          h("span", { class: "muted" }, "No hosts or credentials are in this file. A pipeline provides them as environment variables.")),
+        h("button", { class: "btn", disabled: !state.yaml, onclick: () => navigator.clipboard.writeText(state.yaml) }, "Copy"),
+        h("button", { class: "btn primary", disabled: !state.yaml, onclick: download }, "Download pseudonom.yaml")),
+      h("textarea", { readonly: "", spellcheck: "false", "aria-label": "Exported configuration" }, state.yaml),
+      h("p", { class: "muted", style: "margin:10px 0 0" }, "Then: ", h("code", {}, "pseudonom run -c pseudonom.yaml"))));
+}
+
+// ---------- shell -------------------------------------------------------------
+
+function render() {
+  const keep = document.activeElement && document.activeElement.id;
+  $("nav").replaceChildren(...[[1, "1 · Source"], [2, "2 · Columns"], [3, "3 · Output & run"]].map(([n, label]) =>
+    h("button", { class: state.step === n ? "on" : "", disabled: n > 1 && !state.connected,
+      onclick: () => { state.step = n; state.error = ""; render(); if (n === 3) buildYAML(); } }, label)));
+  const view = state.step === 1 ? viewSource() : state.step === 2 ? viewColumns() : viewOutput();
+  $("main").replaceChildren(state.error ? h("p", { class: "note err", role: "alert" }, state.error) : "", view);
+  if (keep && $(keep)) { const el = $(keep); el.focus(); if (el.setSelectionRange && el.type !== "checkbox") { const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) {} } }
+}
+
+$("loadBtn").onclick = () => $("loadFile").click();
+$("loadFile").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const cfg = await api("POST", "/api/import", { yaml: await file.text() });
+    state.imported = cfg;
+    state.out.type = cfg.output.type; state.out.path = cfg.output.path || ""; state.out.if_exists = cfg.output.if_exists || "fail";
+    state.unknown = (cfg.options && cfg.options.on_unknown_column) || "fail";
+    state.tables = {};
+    if (!state.connected) {
+      state.src.type = cfg.source.type === "jsonl" ? "json" : cfg.source.type;
+      if (cfg.source.path) state.src.path = cfg.source.path;
+      state.step = 1;
+    } else {
+      for (const t of cfg.tables) if (state.tableNames.includes(t.name) || state.tableNames.length === 1) await loadTable(state.tableNames.length === 1 ? state.tableNames[0] : t.name);
+    }
+    state.error = "";
+  } catch (err) { state.error = "Could not load that config: " + err.message; }
+  e.target.value = "";
+  render();
+};
+
+(async () => {
+  try { state.meta = await api("GET", "/api/meta"); render(); }
+  catch (e) { $("main").replaceChildren(h("p", { class: "note err" }, e.message)); }
+})();
+</script>
+</body>
+</html>

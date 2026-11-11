@@ -1,0 +1,359 @@
+package engine
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/NerfBlasters/pseudonom/internal/data"
+)
+
+type rec map[string]string
+
+func (m rec) Role(_, role string) (string, bool) { v, ok := m[role]; return v, ok }
+
+func eng() *Engine { return New([]byte("unit-test-key-0123456789")) }
+
+func TestDeterministicPerKey(t *testing.T) {
+	inputs := [][2]string{
+		{"given_name", "Alice"}, {"family_name", "Johnson"}, {"email", "alice@corp.example"},
+		{"phone", "(312) 555-0142"}, {"ssn", "078-05-1120"}, {"scramble", "AB-1234"},
+		{"street_address", "12 Maple Ave"}, {"ip_address", "203.0.113.7"}, {"uuid", "3fa85f64-5717-4562-b3fc-2c963f66afa6"},
+	}
+	a, b, other := eng(), eng(), New([]byte("a-different-key-9876543210"))
+	differs := 0
+	for _, in := range inputs {
+		x, y, z := a.Apply(in[0], nil, in[1]), b.Apply(in[0], nil, in[1]), other.Apply(in[0], nil, in[1])
+		if x != y {
+			t.Errorf("%s(%q): same key gave %q and %q", in[0], in[1], x, y)
+		}
+		if x == in[1] {
+			t.Errorf("%s(%q) was left unchanged", in[0], in[1])
+		}
+		if x != z {
+			differs++
+		}
+	}
+	if differs < len(inputs)-1 {
+		t.Errorf("a different key changed only %d of %d outputs", differs, len(inputs))
+	}
+}
+
+// Shape must survive: same length, same character class at every position
+// for the punctuation, and the same case style.
+func TestShapePreserved(t *testing.T) {
+	e := eng()
+	c := &Ctx{Rec: rec{RoleGiven: "John", RoleFamily: "O'Brien-Smith"}}
+	cases := [][2]string{
+		{"given_name", "John"}, {"given_name", "JOHN"}, {"given_name", "john"}, {"given_name", "Mary-Ann"},
+		{"family_name", "O'Brien-Smith"}, {"family_name", "van der Berg"}, {"family_name", "McDonald"},
+		{"full_name", "Dr. John Q. O'Brien-Smith Jr."}, {"full_name", "SMITH, JOHN"},
+		{"email", "john.obriensmith84@acme-corp.co.uk"}, {"email", "JOHN+news@Mail.Acme.com"},
+		{"username", "jobriensmith"}, {"company", "Acme Widgets & Sons, Inc."},
+		{"phone", "+1 (312) 555-0199 ext. 42"}, {"phone", "+44 20 7946 0958"},
+		{"street_address", "1234 N. Main St., Apt #5B"}, {"postal_code", "SW1A 1AA"},
+		{"ssn", "123-45-6789"}, {"credit_card", "4111 1111 1111 1111"}, {"scramble", "AB-1234/x9"},
+		{"ip_address", "fe80::1ff:fe23:4567:890a"}, {"mac_address", "00:1A:2b:3c:4d:5e"},
+		{"hostname", "LAPTOP-JOBRIEN01"}, {"uuid", "3fa85f64-5717-4562-b3fc-2c963f66afa6"},
+		{"date", "2024-02-28T13:45:10.120Z"}, {"date_of_birth", "1984-07-12"},
+	}
+	class := func(r rune) rune {
+		switch {
+		case r >= '0' && r <= '9':
+			return '9'
+		case r >= 'a' && r <= 'z':
+			return 'a'
+		case r >= 'A' && r <= 'Z':
+			return 'A'
+		}
+		return r
+	}
+	for _, tc := range cases {
+		out := e.Apply(tc[0], c, tc[1])
+		if out == tc[1] {
+			t.Errorf("%s(%q) unchanged", tc[0], tc[1])
+		}
+		if utf8.RuneCountInString(out) != utf8.RuneCountInString(tc[1]) {
+			t.Errorf("%s(%q) = %q: length changed", tc[0], tc[1], out)
+			continue
+		}
+		if tc[0] == "uuid" || tc[0] == "mac_address" || tc[0] == "ip_address" {
+			continue // hex digits may swap between letters and digits
+		}
+		in, o := []rune(tc[1]), []rune(out)
+		for i := range in {
+			if class(in[i]) != class(o[i]) {
+				t.Errorf("%s(%q) = %q: character %d changed class", tc[0], tc[1], out, i)
+				break
+			}
+		}
+	}
+}
+
+func TestSharedNamesStayShared(t *testing.T) {
+	e := eng()
+	smith := e.Apply("family_name", nil, "Smith")
+	if got := e.Apply("family_name", nil, "SMITH"); got != strings.ToUpper(smith) {
+		t.Errorf("SMITH -> %q, want %q", got, strings.ToUpper(smith))
+	}
+	full := e.Apply("full_name", nil, "Jane Smith")
+	if !strings.HasSuffix(full, " "+smith) {
+		t.Errorf("full name %q does not end in the shared surname %q", full, smith)
+	}
+	jane := e.Apply("given_name", nil, "Jane")
+	if full != jane+" "+smith {
+		t.Errorf("full name %q is not composed of %q and %q", full, jane, smith)
+	}
+	if e.Apply("full_name", nil, "Smith, Jane") != smith+", "+jane {
+		t.Errorf("\"Last, First\" order was not honoured")
+	}
+	if e.Apply("family_name", nil, "Smith") == e.Apply("family_name", nil, "Smyth") {
+		t.Errorf("two different surnames share a replacement")
+	}
+}
+
+func TestEmailFollowsTheRowsName(t *testing.T) {
+	e := eng()
+	c := &Ctx{Rec: rec{RoleGiven: "Alice", RoleFamily: "Johnson"}}
+	g := strings.ToLower(e.Apply("given_name", nil, "Alice"))
+	f := strings.ToLower(e.Apply("family_name", nil, "Johnson"))
+	dom := strings.SplitN(e.Apply("email", nil, "x@northwind.example"), "@", 2)[1]
+	for in, want := range map[string]string{
+		"alice.johnson@northwind.example": g + "." + f + "@" + dom,
+		"ajohnson@northwind.example":      g[:1] + f + "@" + dom,
+		"johnson_alice@northwind.example": f + "_" + g + "@" + dom,
+		"alicej@northwind.example":        g + f[:1] + "@" + dom,
+		"Alice.Johnson@gmail.com":         titleCase(g) + "." + titleCase(f) + "@gmail.com",
+	} {
+		if got := e.Apply("email", c, in); got != want {
+			t.Errorf("email(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// The same address seen later with no name beside it must not change.
+	if got := e.Apply("email", nil, "ajohnson@northwind.example"); got != g[:1]+f+"@"+dom {
+		t.Errorf("address was remapped to %q when seen without its name", got)
+	}
+	if got := e.Apply("email", nil, "support@northwind.example"); got != "support@"+dom {
+		t.Errorf("role mailbox became %q", got)
+	}
+}
+
+func TestInjective(t *testing.T) {
+	e := eng()
+	for _, tc := range []struct {
+		pattern string
+		gen     func(i int) string
+	}{
+		{"email", func(i int) string { return fmt.Sprintf("user%d@corp.example", i) }},
+		{"username", func(i int) string { return fmt.Sprintf("jsmith%d", i) }},
+		{"phone", func(i int) string { return fmt.Sprintf("312-555-%04d", i) }},
+		{"ssn", func(i int) string { return fmt.Sprintf("123-45-%04d", i+1) }},
+		{"scramble", func(i int) string { return fmt.Sprintf("ACCT-%06d", i) }},
+		{"credit_card", func(i int) string { return fmt.Sprintf("411111%010d", i) }},
+		{"ip_address", func(i int) string { return fmt.Sprintf("10.1.%d.%d", i/250, i%250+1) }},
+	} {
+		seen := map[string]string{}
+		for i := 0; i < 5000; i++ {
+			in := tc.gen(i)
+			out := e.Apply(tc.pattern, nil, in)
+			if prev, dup := seen[out]; dup {
+				t.Errorf("%s: %q and %q both became %q", tc.pattern, prev, in, out)
+				break
+			}
+			seen[out] = in
+		}
+	}
+	// Dense spaces: every value of a shape in use at once.
+	for _, tc := range []struct {
+		pattern, format string
+		n               int
+	}{{"scramble", "%03d", 1000}, {"scramble", "A%02d", 100}, {"username", "user%02d", 100}, {"street_address", "%d Main St", 9999}} {
+		seen := map[string]bool{}
+		for i := 0; i < tc.n; i++ {
+			seen[e.Apply(tc.pattern, nil, fmt.Sprintf(tc.format, i))] = true
+		}
+		if len(seen) != tc.n {
+			t.Errorf("%s over %q: %d inputs gave %d outputs", tc.pattern, tc.format, tc.n, len(seen))
+		}
+	}
+	if e.Collisions != 0 {
+		t.Errorf("%d collisions", e.Collisions)
+	}
+	// Every surname in the pool gets its own replacement, of the same length.
+	seen := map[string]bool{}
+	for _, name := range data.Family.All {
+		if nameParticles[name] {
+			continue
+		}
+		out := e.Apply("family_name", nil, name)
+		if seen[out] {
+			t.Fatalf("surname replacement %q used twice", out)
+		}
+		if len(out) != len(name) {
+			t.Fatalf("%q -> %q changed length", name, out)
+		}
+		seen[out] = true
+	}
+}
+
+// The replacement city is a real city of the same state and the replacement
+// ZIP is one of that city's real ZIP codes.
+func TestAddressStaysCoherent(t *testing.T) {
+	e := eng()
+	geo := data.USGeo()
+	checked := 0
+	for _, st := range []string{"IL", "CA", "NY", "TX", "MA", "WY", "HI", "FL"} {
+		for i, c := range geo.ByState[st] {
+			if i%37 != 0 {
+				continue
+			}
+			zip := c.Zips[0]
+			ctx := &Ctx{Rec: rec{RoleCity: c.Name, RoleState: st, RoleZip: zip}}
+			newCity := e.Apply("city", ctx, c.Name)
+			newZip := e.Apply("postal_code", ctx, zip)
+			got := geo.ByZip[newZip]
+			if newCity == c.Name {
+				t.Errorf("%s, %s unchanged", c.Name, st)
+			}
+			if geo.Lookup(st, newCity) == nil {
+				t.Errorf("%s, %s -> %q is not a city in %s", c.Name, st, newCity, st)
+			}
+			found := false
+			for _, z := range geo.Lookup(st, newCity).Zips {
+				found = found || z == newZip
+			}
+			if got == nil || !found {
+				t.Errorf("%s %s %s -> %s %s: ZIP does not belong to the city", c.Name, st, zip, newCity, newZip)
+			}
+			if e.Apply("state", ctx, st) != st {
+				t.Errorf("state changed")
+			}
+			checked++
+		}
+	}
+	if checked < 50 {
+		t.Fatalf("only %d addresses checked", checked)
+	}
+	one := e.Apply("full_address", nil, "1420 W Maple Ave, Springfield, IL 62704")
+	m := regexp.MustCompile(`^\d{4} W \w+ Ave, (.+), IL (\d{5})$`).FindStringSubmatch(one)
+	if m == nil {
+		t.Fatalf("one-line address lost its shape: %q", one)
+	}
+	if c := geo.ByZip[m[2]]; c == nil || c.Name != m[1] || c.State != "IL" {
+		t.Errorf("one-line address %q is not coherent", one)
+	}
+	// A ZIP+4 keeps its suffix shape; a non-US code keeps its format.
+	if out := e.Apply("postal_code", &Ctx{Rec: rec{RoleState: "IL", RoleCity: "Springfield"}}, "62704-1234"); !regexp.MustCompile(`^\d{5}-\d{4}$`).MatchString(out) {
+		t.Errorf("ZIP+4 became %q", out)
+	}
+	if out := e.Apply("postal_code", nil, "SW1A 1AA"); !regexp.MustCompile(`^[A-Z]{2}\d[A-Z] \d[A-Z]{2}$`).MatchString(out) {
+		t.Errorf("UK postcode became %q", out)
+	}
+}
+
+func TestIdentifiersStayValid(t *testing.T) {
+	e := eng()
+	for i := 0; i < 300; i++ {
+		card := e.Apply("credit_card", nil, fmt.Sprintf("4111 1111 1111 %04d", i))
+		d := digitsOnly(card)
+		orig := digitsOnly(fmt.Sprintf("4111 1111 1111 %04d", i))
+		if luhnValid(d) != luhnValid(orig) {
+			t.Fatalf("card %q -> %q changed Luhn validity", orig, card)
+		}
+		if !strings.HasPrefix(d, "411111") {
+			t.Fatalf("issuer prefix lost: %q", card)
+		}
+		ssn := e.Apply("ssn", nil, fmt.Sprintf("219-09-%04d", i+1))
+		if !regexp.MustCompile(`^(?:00[1-9]|0[1-9]\d|[1-8]\d\d)-(?:0[1-9]|[1-9]\d)-\d{4}$`).MatchString(ssn) || strings.HasPrefix(ssn, "666") || strings.HasSuffix(ssn, "-0000") {
+			t.Fatalf("invalid SSN %q", ssn)
+		}
+	}
+	if got := e.Apply("ip_address", nil, "192.168.1.10"); !strings.HasPrefix(got, "192.168.") {
+		t.Errorf("private address left its range: %q", got)
+	}
+	if got := e.Apply("ip_address", nil, "127.0.0.1"); got != "127.0.0.1" {
+		t.Errorf("loopback changed: %q", got)
+	}
+	if got := e.Apply("ip_address", nil, "8.8.8.8/24"); strings.HasPrefix(got, "10.") || strings.HasPrefix(got, "192.168.") || !strings.HasSuffix(got, "/24") {
+		t.Errorf("public address became %q", got)
+	}
+	if a, b := e.Apply("phone", nil, "(312) 555-0142"), e.Apply("phone", nil, "312.555.0142"); digitsOnly(a) != digitsOnly(b) {
+		t.Errorf("one number in two formats became two numbers: %q, %q", a, b)
+	}
+}
+
+func TestDates(t *testing.T) {
+	e := eng()
+	c := &Ctx{Anchor: "row-1"}
+	shapes := map[string]string{
+		"2024-02-28":               `^\d{4}-\d{2}-\d{2}$`,
+		"2024-02-28T13:45:10.120Z": `^\d{4}-\d{2}-\d{2}T13:45:10\.120Z$`,
+		"2024-02-28 13:45:10":      `^\d{4}-\d{2}-\d{2} 13:45:10$`,
+		"3/4/2021":                 `^\d{1,2}/\d{1,2}/2021$`,
+		"03/04/21":                 `^\d{2}/\d{2}/21$`,
+		"March 4, 2021":            `^[A-Z][a-z]+ \d{1,2}, 2021$`,
+		"04-Mar-2021 10:00":        `^\d{2}-[A-Z][a-z]{2}-2021 10:00$`,
+		"20240228":                 `^\d{8}$`,
+		"1700000000":               `^\d{10}$`,
+	}
+	for in, shape := range shapes {
+		out := e.Apply("date", c, in)
+		if out == in || !regexp.MustCompile(shape).MatchString(out) {
+			t.Errorf("date(%q) = %q, want shape %s", in, out, shape)
+		}
+	}
+	// Dates in one row move together.
+	a, b := e.Apply("date", c, "2024-01-10"), e.Apply("date", c, "2024-01-13")
+	var d1, d2 int
+	fmt.Sscanf(a[8:], "%d", &d1)
+	fmt.Sscanf(b[8:], "%d", &d2)
+	if a[:7] == b[:7] && d2-d1 != 3 {
+		t.Errorf("interval not preserved: %s, %s", a, b)
+	}
+	dob := e.Apply("date_of_birth", nil, "1984-07-12")
+	if !strings.HasPrefix(dob, "1984-") || dob == "1984-07-12" {
+		t.Errorf("date_of_birth = %q", dob)
+	}
+}
+
+func TestFreeText(t *testing.T) {
+	e := eng()
+	c := &Ctx{Rec: rec{RoleGiven: "Alice", RoleFamily: "Johnson"}}
+	in := "Call Alice Johnson at (312) 555-0142 or alice.johnson@corp.example; SSN 078-05-1120, card 4111 1111 1111 1111, from 203.0.113.7."
+	out := e.Apply("free_text", c, in)
+	for _, leak := range []string{"Alice", "Johnson", "555-0142", "alice.johnson", "corp.example", "078-05-1120", "4111 1111 1111 1111", "203.0.113.7"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("free text still contains %q: %s", leak, out)
+		}
+	}
+	if !strings.Contains(out, e.Apply("email", c, "alice.johnson@corp.example")) {
+		t.Errorf("embedded email differs from the email pattern: %s", out)
+	}
+	if !strings.HasPrefix(out, "Call ") || !strings.Contains(out, "; SSN ") {
+		t.Errorf("surrounding prose was damaged: %s", out)
+	}
+}
+
+func TestNamespaceSeparatesColumns(t *testing.T) {
+	e := eng()
+	a := e.Apply("scramble", nil, "ACCT-000123")
+	b := e.Apply("scramble", &Ctx{Options: map[string]string{"namespace": "other"}}, "ACCT-000123")
+	if a == b {
+		t.Errorf("a namespace should give an independent mapping")
+	}
+}
+
+func TestEmptyAndUnknown(t *testing.T) {
+	e := eng()
+	if e.Apply("email", nil, "") != "" || e.Apply("email", nil, "   ") != "   " {
+		t.Errorf("blank values must stay blank")
+	}
+	if out := e.Apply("email", nil, "not an email"); out == "not an email" {
+		t.Errorf("a malformed email was passed through unchanged")
+	}
+	if out := e.Apply("date", nil, "sometime in May"); out == "sometime in May" {
+		t.Errorf("an unparseable date was passed through unchanged")
+	}
+}
