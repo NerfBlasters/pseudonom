@@ -2,6 +2,7 @@ package web
 
 import (
 	"database/sql"
+	"fmt"
 
 	"bytes"
 	"context"
@@ -219,5 +220,48 @@ func TestInPlaceNeedsTheDatabaseName(t *testing.T) {
 	}
 	if got := email(); got == "alice@northwind.example" || !strings.HasSuffix(got, ".example") {
 		t.Errorf("email after the in-place run: %q", got)
+	}
+}
+
+func TestForeignKeysAreReported(t *testing.T) {
+	base, token := start(t)
+	path := filepath.Join(t.TempDir(), "keys.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.Exec(`CREATE TABLE accounts (username TEXT PRIMARY KEY, member_no TEXT UNIQUE)`)
+	db.Exec(`CREATE TABLE sessions (id INTEGER PRIMARY KEY, username TEXT REFERENCES accounts(username))`)
+	db.Exec(`CREATE TABLE profiles (username TEXT PRIMARY KEY REFERENCES accounts)`)
+
+	code, res := call(t, "POST", base+"/api/connect", token, map[string]string{"type": "sqlite", "path": path}, nil)
+	if code != 200 {
+		t.Fatalf("connect: %d %v", code, res)
+	}
+	got := map[string]bool{}
+	for _, f := range res["foreign_keys"].([]any) {
+		fk := f.(map[string]any)
+		got[fmt.Sprintf("%v.%v>%v.%v", fk["table"], fk["column"], fk["ref_table"], fk["ref_column"])] = true
+	}
+	if len(got) != 2 || !got["sessions.username>accounts.username"] || !got["profiles.username>accounts.username"] {
+		t.Errorf("foreign keys: %v", got)
+	}
+	_, res = call(t, "GET", base+"/api/table?name=accounts", token, nil, nil)
+	if pk := res["primary_key"].([]any); len(pk) != 1 || pk[0] != "username" {
+		t.Errorf("primary key: %v", res["primary_key"])
+	}
+	_, meta := call(t, "GET", base+"/api/meta", token, nil, nil)
+	only := fmt.Sprint(meta["value_only"])
+	if !strings.Contains(only, "username") || !strings.Contains(only, "scramble") || strings.Contains(only, "city") || strings.Contains(only, "free_text") {
+		t.Errorf("value_only: %v", only)
+	}
+
+	// A CSV has no foreign keys; the field is an empty list, not null.
+	csvPath := filepath.Join(t.TempDir(), "p.csv")
+	os.WriteFile(csvPath, []byte("a\n1\n"), 0o600)
+	_, res = call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": csvPath}, nil)
+	if fks, ok := res["foreign_keys"].([]any); !ok || len(fks) != 0 {
+		t.Errorf("csv foreign keys: %#v", res["foreign_keys"])
 	}
 }

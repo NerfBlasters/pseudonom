@@ -61,7 +61,7 @@ func (t *SQLSource) DatabaseName(ctx context.Context) (string, error) {
 
 // PrimaryKey returns the columns that identify a row. For a SQLite table
 // with no declared key it is the implicit rowid.
-func (t *Target) PrimaryKey(ctx context.Context, table string) ([]string, error) {
+func (t *SQLSource) PrimaryKey(ctx context.Context, table string) ([]string, error) {
 	schema, name := t.d.defSchema, table
 	if t.d.defSchema != "" {
 		if s, n, ok := strings.Cut(table, "."); ok {
@@ -376,12 +376,12 @@ func (t *Target) SetState(ctx context.Context, status string) error {
 
 // ForeignKey is one column pair of a foreign key constraint.
 type ForeignKey struct {
-	Name      string // constraint name; empty for SQLite
-	Table     string // the referencing (child) table
-	Column    string
-	RefTable  string // the referenced (parent) table
-	RefColumn string
-	Def       string // PostgreSQL: the definition, to re-create it
+	Name      string `json:"name"`  // constraint name; synthetic for SQLite
+	Table     string `json:"table"` // the referencing (child) table
+	Column    string `json:"column"`
+	RefTable  string `json:"ref_table"` // the referenced (parent) table
+	RefColumn string `json:"ref_column"`
+	Def       string `json:"-"` // PostgreSQL: the definition, to re-create it
 }
 
 func (t *SQLSource) qualified(schema, name string) string {
@@ -392,7 +392,7 @@ func (t *SQLSource) qualified(schema, name string) string {
 }
 
 // ForeignKeys lists every foreign key column pair in the database.
-func (t *Target) ForeignKeys(ctx context.Context) ([]ForeignKey, error) {
+func (t *SQLSource) ForeignKeys(ctx context.Context) ([]ForeignKey, error) {
 	var out []ForeignKey
 	if t.d.kind == config.SQLite {
 		tables, err := t.Tables(ctx)

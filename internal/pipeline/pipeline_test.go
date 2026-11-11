@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/store"
 )
 
 const key = "pipeline-test-key-0123456789"
@@ -692,5 +693,33 @@ func TestInPlaceDenseUniqueColumn(t *testing.T) {
 	db.QueryRow(`SELECT COUNT(*) FROM lockers WHERE code GLOB '[0-9][0-9][0-9]' AND typeof(n) = 'integer' AND n BETWEEN 1000 AND 9999`).Scan(&shaped)
 	if codes != 1000 || joined != 1000 || moved < 990 || shaped != 1000 {
 		t.Errorf("distinct codes %d, visits still joined %d, lockers that moved %d, values of the right shape %d; want 1000, 1000, ~1000, 1000", codes, joined, moved, shaped)
+	}
+}
+
+func TestMatchForeignKeys(t *testing.T) {
+	tables := []config.Table{
+		{Name: "accounts", Columns: cols("username", "username", "city", "city", "region", "keep")},
+		{Name: "sessions", Columns: cols("id", "keep", "username", "keep")},
+		{Name: "logins", Columns: cols("session_user", "keep", "city", "keep", "region", "scramble")},
+	}
+	fks := []store.ForeignKey{
+		{Table: "sessions", Column: "username", RefTable: "accounts", RefColumn: "username"},
+		{Table: "logins", Column: "session_user", RefTable: "sessions", RefColumn: "username"}, // a chain
+		{Table: "logins", Column: "city", RefTable: "accounts", RefColumn: "city"},             // row-dependent pattern
+		{Table: "logins", Column: "region", RefTable: "accounts", RefColumn: "region"},         // set on the child only
+		{Table: "sessions", Column: "id", RefTable: "elsewhere", RefColumn: "id"},              // table not in the config
+	}
+	notes := MatchForeignKeys(tables, fks)
+	if got := tables[1].Columns[1].Pattern + " " + tables[2].Columns[0].Pattern; got != "username username" {
+		t.Errorf("the pattern did not follow the chain: %s", got)
+	}
+	if tables[2].Columns[1].Pattern != "keep" {
+		t.Errorf("a row-dependent pattern was copied to a linked column")
+	}
+	if tables[0].Columns[2].Pattern != "scramble" {
+		t.Errorf("a pattern set on the referencing column was not copied to the referenced one")
+	}
+	if len(notes) != 3 {
+		t.Errorf("notes: %q", notes)
 	}
 }

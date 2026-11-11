@@ -268,6 +268,14 @@ disables and re-enables it with a full check, MySQL turns off
 `FOREIGN_KEY_CHECKS` for the session. The account needs the rights to do so
 (table owner, in practice).
 
+The web UI shows each column's foreign keys (`→ accounts.username` on the
+referencing column, `← sessions.username` on the referenced one) and keeps
+linked columns on one pattern: choosing a pattern on either end sets it on
+every column in the chain, and a mismatch from a loaded config is flagged
+with a one-click fix. `pseudonom scan` does the same matching when it
+suggests a config. This applies to copy runs too, where a mismatch would not
+be an error but would quietly break joins.
+
 A link that is **not declared** as a foreign key in the database cannot be
 checked. It still survives if you give both columns the same pattern, but
 pseudonom will not notice if you forget one.

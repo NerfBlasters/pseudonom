@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
 	"github.com/NerfBlasters/pseudonom/internal/detect"
@@ -67,4 +68,45 @@ func SuggestTable(table string, infos []ColumnInfo) config.Table {
 		t.Columns = append(t.Columns, config.Column{Name: c.Name, Pattern: p})
 	}
 	return t
+}
+
+// MatchForeignKeys gives both ends of every foreign key the same pattern.
+// A value is replaced the same way wherever it appears only if the columns
+// holding it use the same pattern, so a suggestion made for one end is
+// carried to the other. It returns a description of each column it changed.
+func MatchForeignKeys(tables []config.Table, fks []store.ForeignKey) []string {
+	find := func(table, column string) *config.Column {
+		for i := range tables {
+			if tables[i].Name != table {
+				continue
+			}
+			for j := range tables[i].Columns {
+				if tables[i].Columns[j].Name == column {
+					return &tables[i].Columns[j]
+				}
+			}
+		}
+		return nil
+	}
+	var notes []string
+	for changed := true; changed; {
+		changed = false
+		for _, fk := range fks {
+			child, parent := find(fk.Table, fk.Column), find(fk.RefTable, fk.RefColumn)
+			if child == nil || parent == nil {
+				continue
+			}
+			from, to, name := parent, child, fk.Table+"."+fk.Column
+			if parent.Pattern == engine.Keep {
+				from, to, name = child, parent, fk.RefTable+"."+fk.RefColumn
+			}
+			if from.Pattern == engine.Keep || to.Pattern != engine.Keep || !engine.ValueOnly(from.Pattern, from.Options) {
+				continue
+			}
+			to.Pattern, to.Options = from.Pattern, from.Options
+			notes = append(notes, fmt.Sprintf("%s -> %s, to match the column it is linked to by foreign key", name, to.Pattern))
+			changed = true
+		}
+	}
+	return notes
 }
