@@ -12,6 +12,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -33,11 +34,13 @@ type claim [12]byte
 type Engine struct {
 	key   []byte
 	lists *data.Lists
+	macs  sync.Pool
 
 	mu     sync.Mutex
 	owners map[string]map[claim]claim
 	subs   map[string]*Engine
 	memo   map[string]map[claim]string
+	names  map[string]string // see nameToken
 
 	// Collisions counts values for which no unclaimed output was found.
 	Collisions int64
@@ -56,8 +59,21 @@ func NewWithLists(key []byte, lists *data.Lists) *Engine {
 	return &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
 }
 
+// keyed returns a keyed HMAC ready for writing. Keying one costs two hash
+// blocks, as much as the message itself usually does, so they are reused:
+// after its first Reset an HMAC restores its keyed state without hashing.
+// Hand it back with e.macs.Put when done.
+func (e *Engine) keyed() hash.Hash {
+	if m, ok := e.macs.Get().(hash.Hash); ok {
+		m.Reset()
+		return m
+	}
+	return hmac.New(sha256.New, e.key)
+}
+
 func (e *Engine) seed(ns, input string, attempt int) [32]byte {
-	m := hmac.New(sha256.New, e.key)
+	m := e.keyed()
+	defer e.macs.Put(m)
 	var n [8]byte
 	binary.BigEndian.PutUint64(n[:], uint64(attempt))
 	m.Write([]byte(ns))
@@ -66,7 +82,7 @@ func (e *Engine) seed(ns, input string, attempt int) [32]byte {
 	m.Write([]byte{0})
 	m.Write(n[:])
 	var out [32]byte
-	copy(out[:], m.Sum(nil))
+	m.Sum(out[:0])
 	return out
 }
 

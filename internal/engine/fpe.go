@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/binary"
 	"math/big"
 	"strings"
@@ -23,8 +21,10 @@ const feistelRounds = 8
 func (e *Engine) roundValue(ns string, round int, half *big.Int, mod *big.Int) *big.Int {
 	need := len(mod.Bytes()) + 8
 	var stream []byte
+	m := e.keyed()
+	defer e.macs.Put(m)
 	for block := 0; len(stream) < need; block++ {
-		m := hmac.New(sha256.New, e.key)
+		m.Reset()
 		var n [8]byte
 		binary.BigEndian.PutUint32(n[:4], uint32(round))
 		binary.BigEndian.PutUint32(n[4:], uint32(block))

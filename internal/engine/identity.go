@@ -61,7 +61,31 @@ func set(words ...string) map[string]bool {
 
 // nameToken maps one name word within a namespace, keeping its length, case
 // style and any accented letters.
+// nameToken replaces one word of a name. Names repeat a great deal, so the
+// answers for the most recently seen spellings are kept: the result is the
+// same either way, it is only not worked out again.
 func (e *Engine) nameToken(ns string, pool *data.Pool, tok string) string {
+	key := ns + "\x00" + tok
+	e.mu.Lock()
+	out, ok := e.names[key]
+	e.mu.Unlock()
+	if ok {
+		return out
+	}
+	out = e.nameTokenSlow(ns, pool, tok)
+	e.mu.Lock()
+	if e.names == nil || len(e.names) >= maxNameCache {
+		e.names = map[string]string{}
+	}
+	e.names[key] = out
+	e.mu.Unlock()
+	return out
+}
+
+// maxNameCache bounds the name cache; when full it is simply started again.
+const maxNameCache = 200000
+
+func (e *Engine) nameTokenSlow(ns string, pool *data.Pool, tok string) string {
 	cf := fold(tok)
 	n := utf8.RuneCountInString(tok)
 	if n == 1 {
