@@ -69,6 +69,9 @@ td.name small { color: var(--muted); }
 .vals.after { color: var(--ok); }
 .vals .same { color: var(--muted); }
 .chip { display: inline-block; margin-top: 5px; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--warn-bg); color: var(--warn); cursor: pointer; border: 0; font-family: inherit; }
+.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 11px; background: var(--code); color: var(--muted); }
+.fk { font-size: 12px; color: var(--accent); margin-top: 2px; overflow-wrap: anywhere; }
+.linkwarn { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bad-bg); color: var(--bad); }
 .opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .opts > div { width: 150px; }
 .muted { color: var(--muted); }
@@ -139,7 +142,8 @@ const state = {
   connected: false, srcKind: "", tableNames: [], tables: {}, current: "",
   browse: null,
   out: { type: "csv", path: "", if_exists: "fail", host: "", port: "", user: "", password: "", database: "", params: "" },
-  unknown: "fail", yaml: "", job: null, imported: null, expanded: {},
+  fks: [], notice: "",
+  unknown: "fail", unknownTable: "fail", confirm: "", database: "", yaml: "", job: null, imported: null, expanded: {},
 };
 
 function patternInfo(name) { return state.meta.patterns.find((p) => p.name === name); }
@@ -209,14 +213,17 @@ async function connect() {
   state.busy = true; state.error = ""; render();
   try {
     const res = await api("POST", "/api/connect", state.src);
-    state.connected = true; state.srcKind = res.kind; state.tableNames = res.tables; state.tables = {}; state.job = null;
+    state.connected = true; state.srcKind = res.kind; state.database = res.database || ""; state.confirm = "";
+    state.fks = res.foreign_keys || []; state.notice = "";
+    if (state.out.type === "in_place" && !state.database) state.out.type = "sqlite"; state.tableNames = res.tables; state.tables = {}; state.job = null;
     const json = res.kind === "json";
     if (json) state.out.type = (res.suggested_output || "").endsWith(".jsonl") ? "jsonl" : "json";
     else if (!state.imported) state.out.type = isFile(state.src.type) ? state.src.type : "sqlite";
+    else if (state.imported.mode === "in_place") state.out.type = "in_place";
     if (!state.imported || !state.out.path) state.out.path = res.suggested_output || "sanitized.sqlite";
     state.current = res.tables[0] || "";
     state.step = 2;
-    if (state.current) await loadTable(state.current);
+    if (state.current) { await loadTable(state.current); loadLinked(state.current); }
     if (res.tables.length === 1 && state.current) state.tables[state.current].included = true;
   } catch (e) { state.error = e.message; }
   state.busy = false; render();
@@ -229,6 +236,7 @@ async function loadTable(name) {
   const res = await api("GET", "/api/table?name=" + encodeURIComponent(name));
   const t = { name, count: res.count, included: false, date_anchor: [], preview: null,
     columns: res.columns.map((c) => ({ name: c.name, type: c.type, max_len: c.max_len, samples: c.samples || [],
+      key: (res.primary_key || []).includes(c.name),
       suggestion: c.suggestion && c.suggestion.pattern ? c.suggestion : null, pattern: "keep", group: "", options: {} })) };
   const imp = state.imported && state.imported.tables.find((x) => x.name === name || state.imported.tables.length === 1 && state.tableNames.length === 1);
   if (imp) {
@@ -255,33 +263,109 @@ function tableConfig(t) {
   return out;
 }
 
-let previewTimer = null;
 function refreshPreview(t, delay = 0) {
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(async () => {
+  clearTimeout(t.timer);
+  t.timer = setTimeout(async () => {
     try { t.preview = await api("POST", "/api/preview", tableConfig(t)); t.previewError = ""; }
     catch (e) { t.previewError = e.message; }
     if (state.step === 2 && state.current === t.name) render();
   }, delay);
 }
 
-function setPattern(t, c, pattern) {
-  c.pattern = pattern; c.options = {};
-  if (pattern !== "keep") t.included = true;
-  refreshPreview(t); render();
+// ---------- foreign keys ------------------------------------------------------
+//
+// A value is replaced the same way wherever it appears only if the columns
+// holding it use the same pattern. So columns joined by a foreign key are
+// kept on one pattern: choosing it on either end sets it on every column in
+// the chain.
+
+const same = (a, b) => a.table === b.table && a.column === b.column;
+
+// linked returns every column connected to this one through foreign keys,
+// directly or through other columns.
+function linked(table, column) {
+  const start = { table, column }, seen = [start], queue = [start];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const fk of state.fks) {
+      const child = { table: fk.table, column: fk.column }, parent = { table: fk.ref_table, column: fk.ref_column };
+      for (const [a, b] of [[child, parent], [parent, child]])
+        if (same(a, cur) && !seen.some((x) => same(x, b))) { seen.push(b); queue.push(b); }
+    }
+  }
+  return seen.slice(1);
 }
 
-function applySuggestions(t) {
+const sameSettings = (a, b) => a.pattern === b.pattern && JSON.stringify(cleanOptions(a.options)) === JSON.stringify(cleanOptions(b.options));
+function cleanOptions(o) { return Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== "").sort()); }
+
+function valueOnly(c) {
+  return state.meta.value_only.includes(c.pattern) || (c.pattern === "date" && (c.options || {}).consistency === "value");
+}
+
+// matchLinked copies a column's pattern and options to every column linked
+// to it, loading their tables as needed. It returns the names it changed.
+async function matchLinked(t, c) {
+  const changed = [];
+  for (const m of linked(t.name, c.name)) {
+    if (!state.tableNames.includes(m.table)) continue;
+    const lt = await loadTable(m.table);
+    const lc = lt.columns.find((x) => x.name === m.column);
+    if (!lc || sameSettings(lc, c)) continue;
+    lc.pattern = c.pattern; lc.options = { ...c.options };
+    if (c.pattern !== "keep") lt.included = true;
+    refreshPreview(lt);
+    changed.push(m.table + "." + m.column);
+  }
+  return changed;
+}
+
+// loadLinked fetches the tables this one is linked to, so that their
+// patterns can be compared with its own.
+async function loadLinked(name) {
+  const names = new Set();
+  for (const fk of state.fks) {
+    if (fk.table === name) names.add(fk.ref_table);
+    if (fk.ref_table === name) names.add(fk.table);
+  }
+  let loaded = false;
+  for (const n of names) if (n !== name && state.tableNames.includes(n) && !state.tables[n]) {
+    try { await loadTable(n); loaded = true; } catch (e) { /* shown when the table is opened */ }
+  }
+  if (loaded && state.step === 2) render();
+}
+
+async function setPattern(t, c, pattern, keepOptions) {
+  c.pattern = pattern;
+  if (!keepOptions) c.options = {};
+  if (pattern !== "keep") t.included = true;
+  refreshPreview(t);
+  state.notice = "";
+  render();
+  try {
+    const changed = await matchLinked(t, c);
+    if (changed.length) state.notice = "Linked by foreign key, so set to match " + t.name + "." + c.name + ": " + changed.join(", ") + ".";
+  } catch (e) { state.error = e.message; }
+  render();
+}
+
+async function applySuggestions(t) {
+  const set = [];
   for (const c of t.columns)
-    if (c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep") c.pattern = c.suggestion.pattern;
+    if (c.suggestion && c.suggestion.confidence >= state.meta.threshold && c.pattern === "keep") { c.pattern = c.suggestion.pattern; set.push(c); }
   if (t.columns.some((c) => c.pattern !== "keep")) t.included = true;
   refreshPreview(t);
+  const changed = [];
+  for (const c of set) if (valueOnly(c)) changed.push(...await matchLinked(t, c));
+  return changed;
 }
 
 async function scanAll() {
-  state.busy = true; state.error = ""; render();
+  state.busy = true; state.error = ""; state.notice = ""; render();
   try {
-    for (const name of state.tableNames) applySuggestions(await loadTable(name));
+    const changed = [];
+    for (const name of state.tableNames) changed.push(...await applySuggestions(await loadTable(name)));
+    if (changed.length) state.notice = "Linked by foreign key, so set to match the other end: " + [...new Set(changed)].join(", ") + ".";
   } catch (e) { state.error = e.message; }
   state.busy = false; render();
 }
@@ -302,7 +386,7 @@ function viewColumns() {
       const lt = state.tables[name];
       const n = lt ? lt.columns.filter((c) => c.pattern !== "keep").length : 0;
       return h("div", { class: "t" + (name === state.current ? " on" : ""),
-        onclick: async () => { state.current = name; state.error = ""; try { await loadTable(name); } catch (e) { state.error = e.message; } render(); } },
+        onclick: async () => { state.current = name; state.error = ""; state.notice = ""; try { await loadTable(name); loadLinked(name); } catch (e) { state.error = e.message; } render(); } },
         h("input", { type: "checkbox", checked: lt && lt.included, title: "Include this table in the output", "aria-label": "Include " + name,
           onclick: async (e) => { e.stopPropagation(); const x = await loadTable(name); x.included = e.target.checked; render(); } }),
         h("span", { title: name }, name), n ? h("small", {}, n) : null);
@@ -317,14 +401,34 @@ function viewColumns() {
     const before = t.preview && i !== undefined ? t.preview.before.map((r) => r[i]).filter((v, k) => v !== "" || t.preview.after[k][i] !== "").slice(0, 3) : c.samples.slice(0, 3);
     const afterRows = t.preview && i !== undefined ? t.preview.before.map((r, k) => [r[i], t.preview.after[k][i]]).filter(([b, a]) => b !== "" || a !== "").slice(0, 3) : [];
     const open = state.expanded[t.name + "\u0000" + c.name];
+    const parents = state.fks.filter((f) => f.table === t.name && f.column === c.name);
+    const children = state.fks.filter((f) => f.ref_table === t.name && f.ref_column === c.name);
+    const links = linked(t.name, c.name);
+    // Linked columns whose table is loaded and whose settings differ.
+    const differing = links.map((m) => ({ m, lc: state.tables[m.table] && state.tables[m.table].columns.find((x) => x.name === m.column) }))
+      .filter((x) => x.lc && !sameSettings(x.lc, c));
+    const unavailable = links.filter((m) => !state.tableNames.includes(m.table));
     return h("tr", { class: c.pattern !== "keep" ? "active" : "" },
-      h("td", { class: "name" }, h("b", {}, c.name), h("small", {}, (c.type || "").toLowerCase() + (c.max_len ? "(" + c.max_len + ")" : ""))),
+      h("td", { class: "name" }, h("b", {}, c.name),
+        h("small", {}, (c.type || "").toLowerCase() + (c.max_len ? "(" + c.max_len + ")" : "")),
+        c.key ? h("span", { class: "tag", title: "Part of this table's primary key" }, "key") : null,
+        parents.map((f) => h("div", { class: "fk", title: "Foreign key: values here refer to rows of " + f.ref_table }, "→\u00a0" + f.ref_table + "." + f.ref_column)),
+        children.length ? h("div", { class: "fk", title: "Columns that refer to this one by foreign key:\n" + children.map((f) => f.table + "." + f.column).join("\n") },
+          "←\u00a0" + children.slice(0, 2).map((f) => f.table + "." + f.column).join(", ") + (children.length > 2 ? " +" + (children.length - 2) : "")) : null),
       h("td", {}, h("div", { class: "vals" }, before.length ? before.map((v) => h("div", { title: v }, v)) : h("div", { class: "same" }, "(no values)"))),
       h("td", { style: "min-width:220px" }, patternSelect(t, c),
         c.suggestion && c.pattern === "keep"
           ? h("button", { class: "chip", title: c.suggestion.reason, onclick: () => setPattern(t, c, c.suggestion.pattern) },
               "Looks like: " + patternInfo(c.suggestion.pattern).label + " — use")
           : null,
+        differing.length ? h("div", { class: "linkwarn" },
+          differing.map((x) => x.m.table + "." + x.m.column + " is set to “" + patternInfo(x.lc.pattern).label + "”").join("; ") +
+          ". Linked columns must match or their rows stop lining up. ",
+          h("button", { class: "link", onclick: () => setPattern(t, c, c.pattern, true) }, "Match them to this column")) : null,
+        links.length && c.pattern !== "keep" && !valueOnly(c) ? h("div", { class: "linkwarn" },
+          "This pattern depends on the rest of the row, so the same value would be replaced differently in the linked column. Use one that depends only on the value, such as Scramble.") : null,
+        unavailable.length && c.pattern !== "keep" ? h("div", { class: "linkwarn" },
+          "Linked to " + unavailable.map((m) => m.table + "." + m.column).join(", ") + ", which is not available here and will not be changed.") : null,
         c.pattern !== "keep" ? h("div", { class: "muted", style: "font-size:12px;margin-top:5px" }, p.description, " ",
           h("button", { class: "link", onclick: () => { state.expanded[t.name + "\u0000" + c.name] = !open; render(); } }, open ? "Hide settings" : "Settings")) : null,
         open && c.pattern !== "keep" ? h("div", { class: "opts" },
@@ -333,7 +437,7 @@ function viewColumns() {
             onchange: (e) => { c.group = e.target.value.trim(); refreshPreview(t); } })),
           (p.options || []).map((o) => h("div", {}, h("label", { title: o.description }, o.name),
             h("input", { type: "text", value: c.options[o.name] || "", placeholder: o.default, title: o.description,
-              onchange: (e) => { c.options[o.name] = e.target.value.trim(); refreshPreview(t); } })))) : null),
+              onchange: (e) => { c.options[o.name] = e.target.value.trim(); setPattern(t, c, c.pattern, true); } })))) : null),
       h("td", {}, c.pattern === "keep" ? h("div", { class: "vals same" }, "unchanged")
         : h("div", { class: "vals after" }, afterRows.length ? afterRows.map(([b, a]) => h("div", { class: a === b ? "same" : "", title: a }, a === "" ? "(empty)" : a)) : "…")));
   });
@@ -348,7 +452,13 @@ function viewColumns() {
         h("button", { class: "btn primary", onclick: () => { state.step = 3; render(); buildYAML(); } }, "Next: output")),
       pending.length ? h("p", { class: "note warn" },
         pending.length + (pending.length === 1 ? " column looks" : " columns look") + " like personal data: " + pending.map((c) => c.name).join(", ") + ". ",
-        h("button", { class: "link", onclick: () => { applySuggestions(t); render(); } }, "Select " + (pending.length === 1 ? "it" : "them"))) : null,
+        h("button", { class: "link", onclick: async () => {
+          state.notice = "";
+          try { const ch = await applySuggestions(t); if (ch.length) state.notice = "Linked by foreign key, so set to match the other end: " + [...new Set(ch)].join(", ") + "."; }
+          catch (e) { state.error = e.message; }
+          render();
+        } }, "Select " + (pending.length === 1 ? "it" : "them"))) : null,
+      state.notice ? h("p", { class: "note ok", role: "status" }, state.notice) : null,
       t.previewError ? h("p", { class: "note err" }, t.previewError) : null,
       h("div", { class: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, h("th", {}, "Column"), h("th", {}, "Sample values"), h("th", {}, "Replace with"), h("th", {}, "Result"))),
@@ -361,6 +471,14 @@ function viewColumns() {
 
 function buildConfig() {
   const o = state.out;
+  if (o.type === "in_place") {
+    const c = { version: 1, mode: "in_place", target: { type: state.src.type }, options: {},
+      tables: Object.values(state.tables).filter((t) => t.included).map(tableConfig) };
+    if (state.unknown === "keep") c.options.on_unknown_column = "keep";
+    if (state.unknownTable !== "fail") c.options.on_unknown_table = state.unknownTable;
+    c.tables.sort((a, b) => state.tableNames.indexOf(a.name) - state.tableNames.indexOf(b.name));
+    return c;
+  }
   const cfg = {
     version: 1,
     source: { type: state.src.type === "json" && state.srcKind === "json" ? "json" : state.src.type },
@@ -391,7 +509,7 @@ async function run(dry) {
   state.error = "";
   try {
     const o = state.out;
-    await api("POST", "/api/run", { config: buildConfig(), dry_run: dry,
+    await api("POST", "/api/run", { config: buildConfig(), dry_run: dry, confirm: state.confirm,
       output: { path: o.path, host: o.host, port: o.port, user: o.user, password: o.password, database: o.database, params: o.params } });
     state.job = { running: true, rows: 0, total: -1, table: "" };
     poll();
@@ -411,7 +529,10 @@ function viewOutput() {
   const kinds = json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"]]
     : [["csv", "CSV file(s)"], ["jsonl", "JSON Lines file(s)"], ["json", "JSON file(s)"], ["sqlite", "SQLite file"],
        ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"]];
+  if (state.database) kinds.push(["in_place", "This database, in place (no copy)"]);
+  const inPlace = o.type === "in_place";
   const included = Object.values(state.tables).filter((t) => t.included);
+  const left = state.tableNames.filter((n) => !(state.tables[n] && state.tables[n].included));
   const field = (key, label, type = "text", ph = "") => h("div", {}, h("label", {}, label),
     h("input", { type, value: o[key], placeholder: ph, autocomplete: "off", spellcheck: "false",
       oninput: (e) => { o[key] = e.target.value; }, onchange: buildYAML }));
@@ -420,9 +541,10 @@ function viewOutput() {
   const report = job && job.report;
   return h("div", {},
     h("div", { class: "panel" },
-      h("h2", {}, "Where should the sanitized copy go?"),
+      h("h2", {}, inPlace ? "Sanitize " + state.database + " in place" : "Where should the sanitized copy go?"),
       h("p", { class: "lead" }, included.length
-        ? included.length + (included.length === 1 ? " table" : " tables") + " selected: " + included.map((t) => t.name).join(", ") + ". Tables you did not tick are left out of the output entirely."
+        ? included.length + (included.length === 1 ? " table" : " tables") + " selected: " + included.map((t) => t.name).join(", ") + ". " +
+          (inPlace ? "" : "Tables you did not tick are left out of the output entirely.")
         : "No tables are selected yet. Go back and tick at least one."),
       h("div", { class: "grid" },
         h("div", {}, h("label", {}, "Output type"),
@@ -431,14 +553,29 @@ function viewOutput() {
             if (isFile(o.type) && old && o.path.endsWith(old)) o.path = o.path.slice(0, -old.length) + ext[o.type];
             buildYAML();
           } }, kinds.map(([k, label]) => h("option", { value: k, selected: k === o.type }, label)))),
+        inPlace ? h("div", {}, h("label", {}, "Tables you did not select"),
+          h("select", { onchange: (e) => { state.unknownTable = e.target.value; buildYAML(); } },
+            [["fail", "Stop the run (safe default)"], ["keep", "Leave them as they are"]].map(([k, l]) =>
+              h("option", { value: k, selected: k === state.unknownTable }, l)))) :
         h("div", {}, h("label", {}, "If the output already exists"),
           h("select", { onchange: (e) => { o.if_exists = e.target.value; buildYAML(); } },
             [["fail", "Stop (safe default)"], ["replace", "Replace it"], ["append", "Append (databases)"]].map(([k, l]) =>
               h("option", { value: k, selected: k === o.if_exists }, l)))),
         h("div", {}, h("label", { title: "What a pipeline run does when the source has gained a column this config does not mention" }, "If a new column appears later"),
           h("select", { onchange: (e) => { state.unknown = e.target.value; buildYAML(); } },
-            [["fail", "Stop the run (safe default)"], ["drop", "Leave it out of the output"], ["keep", "Copy it unchanged"]].map(([k, l]) =>
+            [["fail", "Stop the run (safe default)"], ["drop", "Leave it out of the output"], ["keep", inPlace ? "Leave it unchanged" : "Copy it unchanged"]]
+              .filter(([k]) => !(inPlace && k === "drop")).map(([k, l]) =>
               h("option", { value: k, selected: k === state.unknown }, l))))),
+      inPlace ? [
+        h("p", { class: "note warn" }, "This permanently replaces the data in ", h("b", {}, state.database),
+          ". There is no undo. Use it on a disposable clone of production, never on production itself: clone, sanitize the clone here, then promote the clone to your dev environment."),
+        left.length && state.unknownTable === "fail" ? h("p", { class: "note err" },
+          "Not selected: " + left.join(", ") + ". An in-place run leaves unselected tables exactly as they are, so it stops unless every table is accounted for. Tick them in step 2 (leave their columns at “Keep unchanged” if they are harmless), or choose “Leave them as they are” above.") : null,
+        left.length && state.unknownTable === "keep" ? h("p", { class: "note warn" }, "Will be left as they are, with whatever they contain: " + left.join(", ") + ".") : null,
+        h("div", { class: "grid" }, h("div", {}, h("label", { for: "confirm_db" }, "Type the database name to enable the button"),
+          h("input", { id: "confirm_db", type: "text", value: state.confirm, placeholder: state.database, autocomplete: "off", spellcheck: "false",
+            oninput: (e) => { state.confirm = e.target.value; const b = document.getElementById("run_now"); if (b) b.disabled = state.confirm !== state.database; } }))),
+      ] :
       isFile(o.type)
         ? h("div", { class: "grid" }, h("div", { style: "grid-column:1/-1" }, h("label", {}, included.length > 1 && o.type !== "sqlite" ? "Output folder (one file per table)" : "Output file"),
             h("input", { type: "text", value: o.path, spellcheck: "false", oninput: (e) => { o.path = e.target.value; }, onchange: buildYAML })))
@@ -446,7 +583,7 @@ function viewOutput() {
             field("user", "User"), field("password", "Password", "password"), field("params", "Extra parameters")),
           h("p", { class: "note" }, "The tables must already exist in the output database (create them with your migrations). Used for “Run now” only; not saved in the config.")],
       h("div", { class: "bar" },
-        h("button", { class: "btn primary", disabled: !included.length || (job && job.running), onclick: () => run(false) }, "Run now"),
+        h("button", { class: "btn primary", id: "run_now", disabled: !included.length || (job && job.running) || (inPlace && state.confirm !== state.database), onclick: () => run(false) }, inPlace ? "Sanitize in place" : "Run now"),
         h("button", { class: "btn", disabled: !included.length || (job && job.running), onclick: () => run(true), title: "Read and transform everything, write nothing" }, "Dry run"),
         h("span", { class: "muted" }, "or export the config and run it in a pipeline ↓"))),
     job ? h("div", { class: "panel" },
@@ -459,7 +596,8 @@ function viewOutput() {
         h("div", { class: "scroll" }, h("table", {},
           h("thead", {}, h("tr", {}, h("th", {}, "Table"), h("th", {}, "Column"), h("th", {}, "Pattern"), h("th", {}, "Replaced"), h("th", {}, "Unchanged"), h("th", {}, "Empty"))),
           h("tbody", {}, report.tables.flatMap((t) => [
-            h("tr", {}, h("td", {}, h("b", {}, t.name)), h("td", { colspan: "5", class: "muted" }, t.rows.toLocaleString() + " rows" + (t.output ? " → " + t.output : ""))),
+            h("tr", {}, h("td", {}, h("b", {}, t.name)), h("td", { colspan: "5", class: "muted" }, t.truncated ? "emptied, " + t.rows.toLocaleString() + " rows deleted"
+              : t.rows.toLocaleString() + " rows" + (report.in_place ? ", " + (t.updated || 0).toLocaleString() + " rewritten" : "") + (t.output ? " → " + t.output : ""))),
             ...t.columns.filter((c) => c.pattern !== "keep").map((c) => h("tr", {}, h("td", {}), h("td", {}, c.name), h("td", {}, c.pattern),
               h("td", {}, c.changed.toLocaleString()), h("td", {}, c.unchanged.toLocaleString()), h("td", {}, c.empty.toLocaleString()))),
           ])))),
@@ -468,11 +606,12 @@ function viewOutput() {
     h("div", { class: "panel" },
       h("div", { class: "bar" },
         h("div", { class: "grow" }, h("h2", {}, "Config for pipelines"),
-          h("span", { class: "muted" }, "No hosts or credentials are in this file. A pipeline provides them as environment variables.")),
+          h("span", { class: "muted" }, "No hosts or credentials are in this file. A pipeline provides them as environment variables" +
+            (inPlace ? " (PSEUDONOM_TARGET_DSN) and names the database with --confirm-database." : "."))),
         h("button", { class: "btn", disabled: !state.yaml, onclick: () => navigator.clipboard.writeText(state.yaml) }, "Copy"),
         h("button", { class: "btn primary", disabled: !state.yaml, onclick: download }, "Download pseudonom.yaml")),
       h("textarea", { readonly: "", spellcheck: "false", "aria-label": "Exported configuration" }, state.yaml),
-      h("p", { class: "muted", style: "margin:10px 0 0" }, "Then: ", h("code", {}, "pseudonom run -c pseudonom.yaml"))));
+      h("p", { class: "muted", style: "margin:10px 0 0" }, "Then: ", h("code", {}, "pseudonom run -c pseudonom.yaml" + (inPlace ? " --confirm-database " + state.database : "")))));
 }
 
 // ---------- shell -------------------------------------------------------------
@@ -494,8 +633,13 @@ $("loadFile").onchange = async (e) => {
   try {
     const cfg = await api("POST", "/api/import", { yaml: await file.text() });
     state.imported = cfg;
-    state.out.type = cfg.output.type; state.out.path = cfg.output.path || ""; state.out.if_exists = cfg.output.if_exists || "fail";
+    const inPlace = cfg.mode === "in_place";
+    if (inPlace) { state.out.type = "in_place"; cfg.source = cfg.target; }
+    else { state.out.type = cfg.output.type; state.out.path = cfg.output.path || ""; state.out.if_exists = cfg.output.if_exists || "fail"; }
     state.unknown = (cfg.options && cfg.options.on_unknown_column) || "fail";
+    state.unknownTable = (cfg.options && cfg.options.on_unknown_table) || "fail";
+    const emptied = cfg.tables.filter((t) => t.truncate).map((t) => t.name);
+    cfg.tables = cfg.tables.filter((t) => !t.truncate);
     state.tables = {};
     if (!state.connected) {
       state.src.type = cfg.source.type === "jsonl" ? "json" : cfg.source.type;
@@ -504,7 +648,7 @@ $("loadFile").onchange = async (e) => {
     } else {
       for (const t of cfg.tables) if (state.tableNames.includes(t.name) || state.tableNames.length === 1) await loadTable(state.tableNames.length === 1 ? state.tableNames[0] : t.name);
     }
-    state.error = "";
+    state.error = emptied.length ? "This config empties " + emptied.join(", ") + " (truncate: true). The page cannot show or keep that setting: a config exported from here will not include it, so add it back by hand." : "";
   } catch (err) { state.error = "Could not load that config: " + err.message; }
   e.target.value = "";
   render();

@@ -160,28 +160,35 @@ func (s *SQLSource) query(ctx context.Context, table string, limit int, fn func(
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
 		}
-		row := make([]any, len(vals))
-		for i, v := range vals {
-			if b, ok := v.([]byte); ok {
-				switch {
-				case strings.EqualFold(cols[i].Type, "UNIQUEIDENTIFIER") && len(b) == 16:
-					var u mssql.UniqueIdentifier
-					if u.Scan(b) == nil {
-						v = u.String()
-					}
-				case !isBinaryType(cols[i].Type) && utf8.Valid(b):
-					v = string(b)
-				default:
-					v = append([]byte(nil), b...)
-				}
-			}
-			row[i] = v
-		}
+		row := normalize(cols, vals)
 		if err := fn(row); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
+}
+
+// normalize copies a scanned row, turning driver byte slices into strings
+// where the column holds text.
+func normalize(cols []Column, vals []any) []any {
+	row := make([]any, len(vals))
+	for i, v := range vals {
+		if b, ok := v.([]byte); ok {
+			switch {
+			case strings.EqualFold(cols[i].Type, "UNIQUEIDENTIFIER") && len(b) == 16:
+				var u mssql.UniqueIdentifier
+				if u.Scan(b) == nil {
+					v = u.String()
+				}
+			case !isBinaryType(cols[i].Type) && utf8.Valid(b):
+				v = string(b)
+			default:
+				v = append([]byte(nil), b...)
+			}
+		}
+		row[i] = v
+	}
+	return row
 }
 
 func (s *SQLSource) Sample(ctx context.Context, table string, n int) ([][]any, error) {

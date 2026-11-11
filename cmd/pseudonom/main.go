@@ -40,6 +40,8 @@ Connections and the key are read from the environment, never from the config:
   PSEUDONOM_OUTPUT_DSN             mysql://..., sqlserver://...
     or PSEUDONOM_SOURCE_HOST, _PORT, _USER, _PASSWORD, _DATABASE, _PARAMS
   PSEUDONOM_SOURCE_PATH, PSEUDONOM_OUTPUT_PATH   for file sources and outputs
+  PSEUDONOM_TARGET_DSN (or _HOST, ...)           the database a "mode: in_place"
+                                                 config rewrites where it is
 `
 
 func main() {
@@ -94,11 +96,16 @@ func cmdRun(ctx context.Context, args []string) error {
 	dryRun := fs.Bool("dry-run", false, "read and transform everything but write nothing")
 	replace := fs.Bool("replace", false, "overwrite existing output (same as output.if_exists: replace)")
 	quiet := fs.Bool("q", false, "print errors only")
+	confirm := fs.String("confirm-database", os.Getenv("PSEUDONOM_CONFIRM_DATABASE"), "in-place runs: the name of the database you intend to modify")
+	force := fs.Bool("force", false, "in-place runs: proceed on a database an earlier in-place run already touched")
 	fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+	if cfg.Mode == config.InPlace && (*srcPath != "" || *outPath != "" || *replace) {
+		return fmt.Errorf("--source-path, --output-path and --replace do not apply to an in_place config")
 	}
 	if *srcPath != "" {
 		cfg.Source.Path = *srcPath
@@ -120,7 +127,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			return os.Getenv(k)
 		}
 	}
-	opts := pipeline.Options{Getenv: getenv, DryRun: *dryRun}
+	opts := pipeline.Options{Getenv: getenv, DryRun: *dryRun, ConfirmDatabase: *confirm, Force: *force}
 	if !*quiet {
 		opts.Progress = func(table string, rows, total int64) {
 			if total > 0 {
@@ -155,7 +162,14 @@ func cmdRun(ctx context.Context, args []string) error {
 func printReport(rep *pipeline.Report) {
 	w := tabwriter.NewWriter(os.Stderr, 0, 4, 2, ' ', 0)
 	for _, t := range rep.Tables {
-		fmt.Fprintf(w, "\n%s\t%d rows\t%s\n", t.Name, t.Rows, t.Output)
+		switch {
+		case t.Truncated:
+			fmt.Fprintf(w, "\n%s\temptied, %d rows deleted\t\n", t.Name, t.Rows)
+		case rep.InPlace:
+			fmt.Fprintf(w, "\n%s\t%d rows, %d rewritten\t\n", t.Name, t.Rows, t.Updated)
+		default:
+			fmt.Fprintf(w, "\n%s\t%d rows\t%s\n", t.Name, t.Rows, t.Output)
+		}
 		for _, c := range t.Columns {
 			if c.Pattern == engine.Keep {
 				continue
@@ -170,13 +184,19 @@ func printReport(rep *pipeline.Report) {
 		}
 	}
 	w.Flush()
-	if len(rep.SkippedTables) > 0 {
+	if len(rep.SkippedTables) > 0 && !rep.InPlace {
 		fmt.Fprintf(os.Stderr, "\nnot in the config, so not copied: %s\n", strings.Join(rep.SkippedTables, ", "))
 	}
 	for _, warn := range rep.Warnings {
 		fmt.Fprintln(os.Stderr, "warning:", warn)
 	}
+	if rep.ForeignKeys > 0 && !rep.DryRun {
+		fmt.Fprintf(os.Stderr, "\n%d foreign keys had their columns replaced on both ends and were verified afterwards\n", rep.ForeignKeys)
+	}
 	verb := "done"
+	if rep.InPlace {
+		verb = "database " + rep.Database + " sanitized in place"
+	}
 	if rep.DryRun {
 		verb = "dry run complete, nothing written"
 	}
@@ -194,9 +214,14 @@ func cmdScan(ctx context.Context, args []string) error {
 	path := fs.String("path", "", "source file, for csv, json, jsonl and sqlite")
 	outType := fs.String("output-type", "", "output type to write into the config (default: same as the source)")
 	outPath := fs.String("output-path", "", "output path to write into the config")
+	inPlace := fs.Bool("in-place", false, "write a config that sanitizes the database in place; reads PSEUDONOM_TARGET_* instead of PSEUDONOM_SOURCE_*")
 	var tables multiFlag
 	fs.Var(&tables, "table", "table to include (repeatable; default: all)")
 	fs.Parse(args)
+	prefix := "PSEUDONOM_SOURCE"
+	if *inPlace {
+		prefix = "PSEUDONOM_TARGET"
+	}
 
 	if *kind == "" {
 		*kind = store.KindFromPath(*path)
@@ -205,7 +230,7 @@ func cmdScan(ctx context.Context, args []string) error {
 		}
 	}
 	ep := config.Endpoint{Type: *kind, Path: *path}
-	conn, err := store.ConnFromEnv(ep, "PSEUDONOM_SOURCE", os.Getenv)
+	conn, err := store.ConnFromEnv(ep, prefix, os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -226,7 +251,16 @@ func cmdScan(ctx context.Context, args []string) error {
 	if cfg.Output.Path == "" && config.IsFile(cfg.Output.Type) {
 		cfg.Output.Path = store.DefaultOutputPath(*path, cfg.Output.Type)
 	}
+	if *inPlace {
+		if *outType != "" || *outPath != "" {
+			return fmt.Errorf("--in-place has no output")
+		}
+		cfg = &config.Config{Version: config.Version, Mode: config.InPlace, Target: ep}
+	}
 	for _, t := range tables {
+		if t == store.StateTable {
+			continue
+		}
 		infos, err := pipeline.Inspect(ctx, src, t)
 		if err != nil {
 			return fmt.Errorf("table %s: %w", t, err)
@@ -239,6 +273,13 @@ func cmdScan(ctx context.Context, args []string) error {
 					mark = "not selected, low confidence"
 				}
 				fmt.Fprintf(os.Stderr, "%s.%s -> %s (%.0f%%, %s; %s)\n", t, c.Name, c.Suggestion.Pattern, c.Suggestion.Confidence*100, c.Suggestion.Reason, mark)
+			}
+		}
+	}
+	if ss, ok := src.(*store.SQLSource); ok {
+		if fks, err := ss.ForeignKeys(ctx); err == nil {
+			for _, note := range pipeline.MatchForeignKeys(cfg.Tables, fks) {
+				fmt.Fprintln(os.Stderr, note)
 			}
 		}
 	}

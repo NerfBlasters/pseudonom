@@ -163,9 +163,146 @@ variable name, if your pipeline already uses other names.
     PSEUDONOM_OUTPUT_DSN: ${{ secrets.DEV_DB_DSN }}
 ```
 
+For the clone, sanitize, promote pattern, see
+[Sanitizing a database in place](#sanitizing-a-database-in-place).
+
 `run` exits non-zero on any error. `--dry-run` reads and transforms
 everything and writes nothing. `--report` writes per-column counts of values
 replaced, left unchanged and empty.
+
+## Sanitizing a database in place
+
+Copy mode writes sanitized rows somewhere new. In-place mode instead rewrites
+a database where it is, which keeps everything a copy cannot carry over:
+constraints, indexes, views, triggers, sequences and grants.
+
+It is meant for a disposable clone, never for production itself:
+
+1. Clone production to a staging database (restore a backup, or your
+   platform's clone or branch feature).
+2. Sanitize the clone in place.
+3. Promote the clone to the dev environment (rename it, repoint dev at it, or
+   dump and restore it).
+
+```yaml
+version: 1
+mode: in_place
+target:
+  type: postgres            # sqlite, mysql, postgres, mssql
+tables:
+  - name: customers
+    columns:
+      - {name: id, pattern: keep}
+      - {name: email, pattern: email}
+  - name: audit_log
+    truncate: true          # delete every row instead of rewriting them
+  - name: products
+    columns:
+      - {name: sku, pattern: keep}
+      - {name: title, pattern: keep}
+```
+
+```bash
+PSEUDONOM_TARGET_DSN=postgres://user:pass@staging-host:5432/app_staging \
+  pseudonom run -c pseudonom.yaml --confirm-database app_staging
+```
+
+`pseudonom scan --type postgres --in-place` writes a starting config, and the
+web UI offers "This database, in place" as an output.
+
+Because this destroys the original values, the mode is fenced in:
+
+- **Its own connection variables.** It reads `PSEUDONOM_TARGET_*` only. A
+  `PSEUDONOM_SOURCE_DSN` that points at production is never used.
+- **You name the database.** `--confirm-database` (or
+  `PSEUDONOM_CONFIRM_DATABASE`) must match the name the server reports for
+  the connection, or nothing is touched. Two servers can hold databases with
+  the same name, so this does not replace pointing the variable at the right
+  host.
+- **Every table is accounted for.** An unlisted table would stay exactly as
+  it was, so the run stops if the database has one. List it with all columns
+  `keep`, or `truncate: true`, or set `options.on_unknown_table: keep`.
+- **One run per clone.** A small `pseudonom_state` table records the run.
+  A second run, or a run after one that failed part-way, is refused: it
+  would replace replacements and break the consistency between tables.
+  Start again from a fresh clone. (`--force` overrides this.)
+- **Everything is checked first.** The config is validated against the whole
+  database before the first row is changed, and `--dry-run` changes nothing.
+
+### Keys and foreign keys
+
+Keys that are themselves personal data (an email or username as primary key,
+a member number other tables point at) can be replaced, and every row that
+refers to them still refers to the same row afterwards. Nothing extra is
+needed in the config beyond giving **both ends the same pattern**:
+
+```yaml
+  - name: accounts
+    columns:
+      - {name: username, pattern: username}     # primary key
+  - name: sessions
+    columns:
+      - {name: id, pattern: keep}
+      - {name: username, pattern: username}     # references accounts.username
+```
+
+This works because a replacement depends only on the value and the key, so
+the same username becomes the same new username wherever it appears. During
+the run pseudonom:
+
+1. reads the database's foreign keys and refuses to start if a link would
+   break: only one end is being replaced, the two ends use different patterns
+   or options, or the pattern depends on the rest of the row (`city`,
+   `postal_code`, `free_text`, `numeric_noise`, and `date` unless
+   `consistency: value`);
+2. suspends the affected constraints, because while a parent has its new
+   value and a child still has the old one the link is genuinely broken, and
+   because `ON UPDATE CASCADE` would otherwise rewrite the children a second
+   time;
+3. restores the constraints and counts orphaned rows. PostgreSQL and SQL
+   Server re-check every row as the constraint comes back. If any link no
+   longer holds, the run fails.
+
+Suspending means: PostgreSQL drops and re-creates the constraint, SQL Server
+disables and re-enables it with a full check, MySQL turns off
+`FOREIGN_KEY_CHECKS` for the session. The account needs the rights to do so
+(table owner, in practice).
+
+The web UI shows each column's foreign keys (`→ accounts.username` on the
+referencing column, `← sessions.username` on the referenced one) and keeps
+linked columns on one pattern: choosing a pattern on either end sets it on
+every column in the chain, and a mismatch from a loaded config is flagged
+with a one-click fix. `pseudonom scan` does the same matching when it
+suggests a config. This applies to copy runs too, where a mismatch would not
+be an error but would quietly break joins.
+
+A link that is **not declared** as a foreign key in the database cannot be
+checked. It still survives if you give both columns the same pattern, but
+pseudonom will not notice if you forget one.
+
+Unique columns are handled the same way whether or not they are keys. A
+row's replacement may be a value another row has not given up yet; such
+values are held back and written once the other row has moved, and a cycle
+of rows waiting on each other is broken by moving one of them through a
+temporary value.
+
+### Limits of in-place mode
+
+- Each rewritten table needs a **primary key** (SQLite's implicit rowid
+  counts). Tables without one can be truncated, or sanitized in copy mode.
+- **Keys of a table whose key is replaced are held in memory** for the
+  duration of that table, as are values waiting for another row to move.
+- A **unique column whose values are tightly packed** (every code from 000
+  to 999 in use) takes several statements per row instead of a batched
+  update, so it is much slower.
+- Uniqueness that spans **several rewritten columns** at once may not be
+  resolvable; the run then fails and says so.
+- It is **not atomic across the database**. Rows are committed in batches;
+  a failure leaves the clone partly sanitized, possibly with foreign keys
+  still suspended, and the marker says so. Start again from a fresh clone.
+- Old values can linger in **backups, write-ahead logs, replicas and free
+  pages**. Promote the clone by dump and restore if that matters to you.
+- Triggers on the tables fire for these updates.
 
 ## Outputs
 
@@ -206,8 +343,9 @@ the program; they are not written to disk or into the exported config.
   These keep the data realistic; combined with other kept columns they can
   narrow down who a row is about. Pseudonymized data is lower-risk, not
   anonymous: keep treating it as confidential.
-- **Not copied:** views, triggers, sequences' current values, and (outside
-  SQLite to SQLite) constraints and indexes.
+- **Not copied** in copy mode: views, triggers, sequences' current values,
+  and (outside SQLite to SQLite) constraints and indexes. In-place mode
+  keeps all of them.
 - **Memory** grows with the number of distinct names, emails and similar
   values, because uniqueness is tracked for the whole run. This has not been
   measured on very large databases yet.

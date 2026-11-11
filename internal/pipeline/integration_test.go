@@ -218,6 +218,151 @@ func TestServers(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), "wrong-Passw0rd-xyz") {
 				t.Errorf("bad credentials: %v", err)
 			}
+			// In place: sanitize the source clone itself, schema untouched.
+			t.Run("in place", func(t *testing.T) {
+				ip := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: s.kind},
+					Tables: []config.Table{cfg.Tables[0], cfg.Tables[1]}}
+				tenv := env(map[string]string{"PSEUDONOM_TARGET_DSN": srcDSN})
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv}); err == nil || !strings.Contains(err.Error(), "--confirm-database psn_src") {
+					t.Fatalf("unconfirmed: %v", err)
+				}
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_out"}); err == nil || !strings.Contains(err.Error(), "refusing") {
+					t.Fatalf("wrong database confirmed: %v", err)
+				}
+				var still int
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE first_name = 'Alice'`).Scan(&still)
+				if still != 1 {
+					t.Fatal("a refused run modified the database")
+				}
+				rep, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_src"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rep.Database != "psn_src" || rep.Tables[0].Updated != 3 || rep.Tables[1].Updated != 3 {
+					t.Errorf("report: %+v", rep.Tables)
+				}
+				// Same key, so the clone now holds exactly what the copy did.
+				var f2, l2, e2, z2, c2, d2, u2 sql.NullString
+				var av []byte
+				src.QueryRow(`SELECT first_name, last_name, email, zip, city, CAST(dob AS CHAR(10)), CAST(uid AS CHAR(36)), avatar FROM customers WHERE id = 1`).
+					Scan(&f2, &l2, &e2, &z2, &c2, &d2, &u2, &av)
+				if f2 != first || l2 != last || e2 != email || z2 != zip || c2 != city || d2 != dob || !strings.EqualFold(u2.String, uid.String) || string(av) != "\xde\xad\xbe\xef" {
+					t.Errorf("in place differs from copy: %v %v %v %v %v %v %v", f2, l2, e2, z2, c2, d2, u2)
+				}
+				var joined, nulls, leaked int
+				src.QueryRow(`SELECT COUNT(*) FROM orders o JOIN customers c ON c.email = o.customer_email`).Scan(&joined)
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE id = 3 AND email IS NULL AND dob IS NULL AND uid IS NULL AND created_at IS NULL`).Scan(&nulls)
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE email LIKE '%northwind%' OR last_name = 'Johnson' OR city = 'Springfield'`).Scan(&leaked)
+				if joined != 2 || nulls != 1 || leaked != 0 {
+					t.Errorf("joined %d, nulls kept %d, leaked %d", joined, nulls, leaked)
+				}
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_src"}); err == nil || !strings.Contains(err.Error(), "already been sanitized") {
+					t.Errorf("second run: %v", err)
+				}
+			})
+
+			// Keys that are personal data, with enforced foreign keys
+			// pointing at them, one of them cascading.
+			t.Run("in place keys", func(t *testing.T) {
+				admin.Exec("DROP DATABASE IF EXISTS psn_keys")
+				exec(t, admin, s.create("psn_keys"))
+				dsn := fmt.Sprintf(tmpl, "psn_keys")
+				db := open(t, s.kind, dsn)
+				for _, q := range []string{
+					`CREATE TABLE accounts (username VARCHAR(20) NOT NULL PRIMARY KEY, first_name VARCHAR(40), last_name VARCHAR(40), member_no CHAR(3) NOT NULL UNIQUE)`,
+					`CREATE TABLE sessions (id INT NOT NULL PRIMARY KEY, username VARCHAR(20), CONSTRAINT fk_sess FOREIGN KEY (username) REFERENCES accounts(username) ON UPDATE CASCADE)`,
+					`CREATE TABLE profiles (username VARCHAR(20) NOT NULL PRIMARY KEY, bio VARCHAR(20), CONSTRAINT fk_prof FOREIGN KEY (username) REFERENCES accounts(username))`,
+					`CREATE TABLE cards (member_no CHAR(3) NOT NULL, slot INT NOT NULL, PRIMARY KEY (member_no, slot), CONSTRAINT fk_card FOREIGN KEY (member_no) REFERENCES accounts(member_no))`,
+				} {
+					exec(t, db, q)
+				}
+				// Every member number from 000 to 999 is in use, so each
+				// replacement is another row's current value.
+				const n = 1000
+				for lo := 0; lo < n; lo += 250 {
+					var a, se, pr, ca []string
+					for i := lo; i < lo+250; i++ {
+						u := fmt.Sprintf("user%04d", i)
+						if i == 0 {
+							u = "ajohnson"
+						}
+						a = append(a, fmt.Sprintf("('%s','Alice','Johnson','%03d')", u, i))
+						se = append(se, fmt.Sprintf("(%d,'%s')", i, u))
+						pr = append(pr, fmt.Sprintf("('%s','bio')", u))
+						ca = append(ca, fmt.Sprintf("('%03d',1),('%03d',2)", i, i))
+					}
+					exec(t, db, "INSERT INTO accounts VALUES "+strings.Join(a, ","))
+					exec(t, db, "INSERT INTO sessions VALUES "+strings.Join(se, ","))
+					exec(t, db, "INSERT INTO profiles VALUES "+strings.Join(pr, ","))
+					exec(t, db, "INSERT INTO cards VALUES "+strings.Join(ca, ","))
+				}
+				exec(t, db, "INSERT INTO sessions VALUES (5000, NULL)")
+				ip := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: s.kind},
+					Tables: []config.Table{
+						{Name: "sessions", Columns: cols("id", "keep", "username", "username")},
+						{Name: "cards", Columns: cols("member_no", "scramble", "slot", "keep")},
+						{Name: "accounts", Columns: cols("username", "username", "first_name", "given_name", "last_name", "family_name", "member_no", "scramble")},
+						{Name: "profiles", Columns: cols("username", "username", "bio", "keep")},
+					}}
+				tenv := env(map[string]string{"PSEUDONOM_TARGET_DSN": dsn})
+
+				bad := *ip
+				bad.Tables = append([]config.Table(nil), ip.Tables...)
+				bad.Tables[0] = config.Table{Name: "sessions", Columns: cols("id", "keep", "username", "keep")}
+				if _, err := Run(context.Background(), &bad, Options{Getenv: tenv, ConfirmDatabase: "psn_keys"}); err == nil || !strings.Contains(err.Error(), "sessions.username references accounts.username") {
+					t.Fatalf("one-sided foreign key: %v", err)
+				}
+
+				rep, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_keys"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rep.ForeignKeys != 3 {
+					t.Errorf("verified %d foreign keys, want 3", rep.ForeignKeys)
+				}
+				count := func(q string) (c int) {
+					if err := db.QueryRow(q).Scan(&c); err != nil {
+						t.Fatalf("%v\n%s", err, q)
+					}
+					return
+				}
+				for what, got := range map[string]int{
+					"distinct usernames":      count(`SELECT COUNT(DISTINCT username) FROM accounts`),
+					"distinct member numbers": count(`SELECT COUNT(DISTINCT member_no) FROM accounts`),
+					"sessions joined":         count(`SELECT COUNT(*) FROM sessions s JOIN accounts a ON a.username = s.username`),
+					"profiles joined":         count(`SELECT COUNT(*) FROM profiles p JOIN accounts a ON a.username = p.username`),
+					"cards joined (2 each)":   count(`SELECT COUNT(*) FROM cards c JOIN accounts a ON a.member_no = c.member_no`) / 2,
+					"numeric member numbers":  count(`SELECT COUNT(*) FROM accounts WHERE member_no NOT LIKE '%[^0-9]%' AND member_no NOT LIKE '%~%' AND member_no NOT LIKE '%^%'`),
+				} {
+					if got != n {
+						t.Errorf("%s: %d, want %d", what, got, n)
+					}
+				}
+				if count(`SELECT COUNT(*) FROM accounts WHERE first_name = 'Alice' OR last_name = 'Johnson' OR username = 'ajohnson'`) != 0 {
+					t.Errorf("original names or the name-derived key survived")
+				}
+				if count(`SELECT COUNT(*) FROM sessions WHERE username IS NULL`) != 1 {
+					t.Errorf("the NULL foreign key did not stay NULL")
+				}
+				var user, first, last string
+				db.QueryRow(`SELECT a.username, a.first_name, a.last_name FROM accounts a JOIN sessions s ON s.username = a.username WHERE s.id = 0`).Scan(&user, &first, &last)
+				if want := strings.ToLower(first[:1] + last); user != want {
+					t.Errorf("the name-derived key became %q, want %q", user, want)
+				}
+				// The constraints are back and enforced.
+				for _, q := range []string{
+					`INSERT INTO sessions VALUES (9001, 'nobody-here')`,
+					`INSERT INTO profiles VALUES ('nobody-here', 'x')`,
+					`INSERT INTO cards VALUES ('@@@', 1)`,
+				} {
+					if _, err := db.Exec(q); err == nil {
+						t.Errorf("a foreign key is no longer enforced: %s", q)
+					}
+				}
+				if s.kind == config.MSSQL && count(`SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 1 OR is_not_trusted = 1`) != 0 {
+					t.Errorf("a foreign key was left disabled or untrusted")
+				}
+			})
 		})
 	}
 }
