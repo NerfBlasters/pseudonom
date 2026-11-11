@@ -485,7 +485,8 @@ What to expect on your own data:
   mostly `keep` are faster. That machine did not expose the CPU's SHA
   instructions, so hardware that does should do better.
 - **Memory** grows with the number of distinct emails, usernames and
-  hostnames (about 150 bytes each here), plus distinct names and words.
+  hostnames (about 300 bytes of process memory for each here), plus distinct
+  names and words.
   Uniqueness of those is tracked for the whole run, and replacements that
   were rebuilt from a name are remembered for other tables. Phone, SSN,
   card, UUID and other number-like patterns keep nothing.
