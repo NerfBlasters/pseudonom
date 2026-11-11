@@ -606,7 +606,9 @@ async function sampleRun() {
 
 function csvOf(t) {
   const q = (v) => v == null ? "" : /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
-  return [t.columns, ...t.after].map((r) => r.map(q).join(",")).join("\n") + "\n";
+  // Columns the run would leave out are left out here too.
+  const keep = t.columns.map((_, i) => t.patterns[i] !== "drop");
+  return [t.columns, ...t.after].map((r) => r.filter((_, i) => keep[i]).map(q).join(",")).join("\n") + "\n";
 }
 
 function viewSample() {
@@ -624,22 +626,25 @@ function viewSample() {
     s.tables.map((t) => {
       if (t.truncated) return h("div", {}, h("h2", {}, t.name), h("p", { class: "muted" }, "A run empties this table."));
       const stat = Object.fromEntries((t.stats || []).map((c) => [c.name, c]));
-      const replaced = t.patterns.filter((p) => p !== "keep").length;
+      const replaced = t.patterns.filter((p) => p !== "keep" && p !== "drop").length;
       return h("div", { style: "margin-top:18px" },
         h("div", { class: "bar" },
           h("div", { class: "grow" }, h("b", {}, t.name), " ",
             h("span", { class: "muted" }, t.before.length + (t.total >= 0 ? " of " + t.total.toLocaleString() : "") + " rows · " + replaced + " of " + t.columns.length + " columns replaced")),
           h("button", { class: "btn", onclick: () => save(t.name.replace(/[^\w.-]+/g, "_") + ".sample.csv", csvOf(t), "text/csv"),
             title: "Save these sanitized rows as a CSV file" }, "Download sample (CSV)")),
-        t.unlisted && t.unlisted.length ? h("p", { class: "note warn" }, "Not in the config, shown unchanged: " + t.unlisted.join(", ") + ".") : null,
+        t.unlisted && t.unlisted.length ? h("p", { class: "note warn" }, "Not in the config, and copied unchanged because new columns are set to be kept: " + t.unlisted.join(", ") + ".") : null,
+        t.dropped && t.dropped.length ? h("p", { class: "note" }, "Not in the config, so left out of the output: " + t.dropped.join(", ") + ".") : null,
         h("div", { class: "scroll" }, h("table", { class: "sample" },
           h("thead", {}, h("tr", {}, t.columns.map((c, i) => {
             const st = stat[c], p = t.patterns[i];
+            if (p === "drop") return h("th", { title: "Not in the config: left out of the output" }, c, h("small", {}, "left out"));
             return h("th", { title: p === "keep" ? "Kept unchanged" : patternInfo(p).label + (st ? ": " + st.changed + " replaced, " + st.unchanged + " unchanged, " + st.empty + " empty" : "") },
               c, p === "keep" ? null : h("small", {}, patternInfo(p).label));
           }))),
           h("tbody", {}, t.before.map((row, r) => h("tr", {}, row.map((b, i) => {
             const a = t.after[r][i], p = t.patterns[i];
+            if (p === "drop") return h("td", { class: "kept", title: "Left out of the output" }, state.sampleCompare ? h("div", { class: "was" }, b == null ? nul() : b) : "—");
             if (p === "keep") return h("td", { class: "kept", title: b }, b == null ? nul() : b);
             if (a === b) return h("td", { class: b == null || b.trim() === "" || p === "state" ? "kept" : "unchanged",
               title: b == null || b.trim() === "" ? "Empty, so there was nothing to replace" : p === "state" ? "Kept on purpose" : "This value came out unchanged" }, b == null ? nul() : b);

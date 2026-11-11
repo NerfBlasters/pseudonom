@@ -47,6 +47,18 @@ func TestJSONRows(t *testing.T) {
 	if _, err := jsonRows([]any{when}, 1, []string{"varchar(20)"}); err == nil {
 		t.Error("a time for a text column should be refused")
 	}
+	// json.Marshal would quietly replace bytes that are not UTF-8.
+	if _, err := jsonRows([]any{"a\xe9b"}, 1, []string{"nvarchar(max)"}); err == nil {
+		t.Error("text that is not valid UTF-8 should be refused")
+	}
+	// Strings are read at full width so that an over-long one is refused by
+	// the column instead of being cut short on the way in.
+	for in, want := range map[string]string{"varchar(4)": "nvarchar(max)", "nchar(10)": "nvarchar(max)", "nvarchar(max)": "nvarchar(max)",
+		"char(2)": "nvarchar(max)", "int": "int", "decimal(12,2)": "decimal(12,2)", "datetime2(7)": "datetime2(7)", "": ""} {
+		if got := wideDecl(in); got != want {
+			t.Errorf("wideDecl(%q) = %q, want %q", in, got, want)
+		}
+	}
 	if got := openJSON([]string{"pk0", "nv0"}, []string{"int", "varchar(40)"}); got != "OPENJSON(@p1) WITH (pk0 int '$[0]', nv0 varchar(40) '$[1]')" {
 		t.Error(got)
 	}

@@ -72,7 +72,9 @@ PSEUDONOM_KEY=$(pseudonom keygen) pseudonom run -c examples/pseudonom.yaml
   form if the replacement has one, otherwise on the nearest vowel (for a
   vowel) or consonant, so a replacement can stop being a dictionary word.
   The same name with and without its accent gets the same replacement apart
-  from the accent. Other scripts (Cyrillic, Greek, CJK and so on) are
+  from the accent, unless that spelling is already taken or would rebuild
+  the original, in which case another word is used. A name made up entirely
+  of accented letters loses them, since nothing else can be made of them. Other scripts (Cyrillic, Greek, CJK and so on) are
   replaced character by character within the same script.
 - **Validity.** City, state and ZIP still agree. Card numbers keep their
   issuer prefix and Luhn validity. SSNs are structurally valid. UUIDs keep

@@ -106,7 +106,28 @@ func (e *Engine) nameTokenSlow(ns string, pool *data.Pool, tok string) string {
 		}
 		return w
 	})
-	return styled(tok, alias)
+	if isASCII(tok) {
+		return styleLike(tok, alias)
+	}
+	// The spelling with accents is claimed in its own right. Two names
+	// whose plain replacements differ only where an accent lands would
+	// otherwise come out alike, and a replacement that differs from the
+	// original only there would turn back into the original. The first
+	// choice is the plain replacement re-accented, so that Maria and María
+	// still correspond; after that, other words are tried.
+	lc := strings.ToLower(tok)
+	out := e.mapInjective(ns+":accent", lc, func(r *rand.Rand, attempt int) string {
+		w := alias
+		if attempt > 0 {
+			w = poolWord(r, pool, n, attempt)
+		}
+		return carryAccents(lc, w)
+	})
+	if strings.EqualFold(out, tok) {
+		// Every letter is accented, so nothing else can be made of them.
+		return styleLike(tok, alias)
+	}
+	return styleLike(tok, out)
 }
 
 // nameWords maps every word of a name in one namespace, keeping separators
@@ -472,7 +493,7 @@ func (e *Engine) recall(ns, v string) (string, bool) {
 	var out string
 	var ok bool
 	if m := e.memo[ns]; m != nil {
-		out, ok = m.get(hash64(e.salt[0], lc), hash64(e.salt[1], lc))
+		out, ok = m.get(e.digest(lc), e.check(lc))
 	}
 	e.mu.Unlock()
 	if !ok {
@@ -497,7 +518,7 @@ func (e *Engine) remember(ns, v, out string) {
 	if e.memo[ns] == nil {
 		e.memo[ns] = &memoTable{at: map[uint64]uint64{}}
 	}
-	e.memo[ns].put(hash64(e.salt[0], lc), hash64(e.salt[1], lc), out)
+	e.memo[ns].put(e.digest(lc), e.check(lc), out)
 }
 
 func (e *Engine) username(c *Ctx, v string) string {

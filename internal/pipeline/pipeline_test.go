@@ -854,3 +854,45 @@ func show(c *string) string {
 	}
 	return *c
 }
+
+// A sample must treat columns the config does not mention as the run would:
+// what a run leaves out must not appear in the sample's output either.
+func TestSampleHonoursUnknownColumnPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "p.csv")
+	write(t, path, "id,ssn\n1,078-05-1120\n2,219-09-9999\n")
+	ctx := context.Background()
+	src, err := store.OpenSource(ctx, store.Conn{Type: config.CSV, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	cfg := &config.Config{Version: 1, Tables: []config.Table{{Name: "p", Columns: cols("id", "keep")}}}
+	eng := engine.New([]byte("0123456789abcdef-policy"))
+
+	if _, err := Sample(ctx, src, cfg, eng, 10); err == nil || !strings.Contains(err.Error(), "ssn") {
+		t.Errorf("with the default policy the sample should fail as the run would: %v", err)
+	}
+	cfg.Options.OnUnknownColumn = "drop"
+	res, err := Sample(ctx, src, cfg, eng, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := res.Tables[0]
+	if st.Patterns[1] != Dropped || len(st.Dropped) != 1 || len(st.Unlisted) != 0 {
+		t.Fatalf("patterns %v dropped %v unlisted %v", st.Patterns, st.Dropped, st.Unlisted)
+	}
+	for i, row := range st.After {
+		if row[1] != nil {
+			t.Errorf("row %d: a dropped column has the value %q in the sample output", i, *row[1])
+		}
+		if row[0] == nil || *row[0] != *st.Before[i][0] {
+			t.Errorf("row %d: the kept column is wrong", i)
+		}
+	}
+	cfg.Options.OnUnknownColumn = "keep"
+	res, err = Sample(ctx, src, cfg, eng, 10)
+	if err != nil || len(res.Tables[0].Unlisted) != 1 || *res.Tables[0].After[0][1] != "078-05-1120" {
+		t.Errorf("keep: %v %+v", err, res)
+	}
+}

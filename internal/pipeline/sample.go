@@ -10,6 +10,10 @@ import (
 	"github.com/NerfBlasters/pseudonom/internal/store"
 )
 
+// Dropped stands in the Patterns of a sample for a column that the run
+// would leave out of its output.
+const Dropped = "drop"
+
 // MaxSampleRows is the most rows per table a sample run reads.
 const MaxSampleRows = 500
 
@@ -26,10 +30,12 @@ type SampleTable struct {
 	Before    [][]*string `json:"before"`
 	After     [][]*string `json:"after"`
 	Stats     []ColStat   `json:"stats"`
-	// Unlisted are source columns the config does not mention. A real run
-	// treats them as options.on_unknown_column says; here they are shown
-	// unchanged.
+	// Unlisted are source columns the config does not mention and that
+	// options.on_unknown_column: keep lets through unchanged. Dropped are
+	// those that on_unknown_column: drop leaves out: their pattern is given
+	// as Dropped and they have no value in After.
 	Unlisted []string `json:"unlisted,omitempty"`
+	Dropped  []string `json:"dropped,omitempty"`
 }
 
 // SampleResult is the outcome of a sample run.
@@ -63,6 +69,10 @@ func cells(row []any) []*string {
 // Sample applies a config to the first n rows of each of its tables and
 // returns them before and after. It reads only, and writes nothing anywhere.
 //
+// Columns the config does not mention are treated as a run would treat
+// them: with on_unknown_column: fail (the default) the sample fails as the
+// run would, and with drop they are absent from the result.
+//
 // It goes through the same steps as a run, with one difference that follows
 // from reading less: values that are rebuilt from a name (an email address in
 // a table that has no name columns) are matched to the people found in the
@@ -75,6 +85,7 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 		n = MaxSampleRows
 	}
 	res := &SampleResult{Rows: n}
+	policy := cfg.UnknownColumnPolicy()
 	srcTables, err := src.Tables(ctx)
 	if err != nil {
 		return nil, err
@@ -118,7 +129,12 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 			p, listed := pattern[c.Name]
 			if !listed {
 				p = engine.Keep
-				st.Unlisted = append(st.Unlisted, c.Name)
+				if policy == "drop" {
+					p = Dropped
+					st.Dropped = append(st.Dropped, c.Name)
+				} else {
+					st.Unlisted = append(st.Unlisted, c.Name)
+				}
 			}
 			st.Patterns = append(st.Patterns, p)
 		}
@@ -135,7 +151,7 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 			})
 			return row
 		}
-		tr := NewJSONTransformer(eng, tbl, "keep")
+		tr := NewJSONTransformer(eng, tbl, policy)
 		var recs []any
 		if err := js.Records(ctx, n, func(rec any) error { recs = append(recs, rec); return nil }); err != nil {
 			return nil, err
@@ -183,20 +199,28 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 		if err != nil {
 			return nil, fmt.Errorf("table %s: %w", tbl.Name, err)
 		}
-		cols, drop, _, kept, err := plan(tbl, srcCols, "keep")
+		cols, drop, dropped, kept, err := plan(tbl, srcCols, policy)
 		if err != nil {
 			return nil, err
 		}
-		st.Unlisted = kept
+		st.Unlisted, st.Dropped = kept, dropped
 		for j, c := range srcCols {
 			st.Columns = append(st.Columns, c.Name)
-			st.Patterns = append(st.Patterns, cols[j].Pattern)
+			if drop[j] {
+				st.Patterns = append(st.Patterns, Dropped)
+			} else {
+				st.Patterns = append(st.Patterns, cols[j].Pattern)
+			}
 		}
 		rows, err := src.Sample(ctx, name, n)
 		if err != nil {
 			return nil, fmt.Errorf("table %s: %w", tbl.Name, err)
 		}
-		todo = append(todo, &work{st: st, tr: NewTransformer(eng, cols, drop, tbl.DateAnchor), rows: rows})
+		tr := NewTransformer(eng, cols, drop, tbl.DateAnchor)
+		if len(tr.emit) == 0 {
+			return nil, fmt.Errorf("table %s: every column would be dropped", tbl.Name)
+		}
+		todo = append(todo, &work{st: st, tr: tr, rows: rows})
 	}
 	// Learning pass over every table first, as in a run: see Engine.recall.
 	for _, w := range todo {
@@ -209,7 +233,12 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 	for _, w := range todo {
 		for _, r := range w.rows {
 			w.st.Before = append(w.st.Before, cells(r))
-			w.st.After = append(w.st.After, cells(w.tr.Apply(r)))
+			// Apply returns the columns the run writes; dropped ones stay nil.
+			after := make([]*string, len(r))
+			for o, v := range w.tr.Apply(r) {
+				after[w.tr.emit[o]] = cell(v)
+			}
+			w.st.After = append(w.st.After, after)
 		}
 		w.st.Stats = w.tr.Stats
 	}
@@ -230,7 +259,9 @@ func finishSample(res *SampleResult, eng *engine.Engine) {
 // Preview returns the first n rows of one table before and after its config
 // is applied, as display strings. Nothing is written anywhere.
 func Preview(ctx context.Context, src store.Source, tbl config.Table, eng *engine.Engine, n int) (cols []string, before, after [][]string, err error) {
-	res, err := Sample(ctx, src, &config.Config{Tables: []config.Table{tbl}}, eng, n)
+	// The page lists every column itself; one it has not caught up with yet
+	// is shown as it is rather than failing the preview.
+	res, err := Sample(ctx, src, &config.Config{Options: config.Options{OnUnknownColumn: "keep"}, Tables: []config.Table{tbl}}, eng, n)
 	if err != nil {
 		return nil, nil, nil, err
 	}

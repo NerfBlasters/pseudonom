@@ -332,7 +332,7 @@ func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []
 			decls := make([]string, len(cols))
 			ok := true
 			for i, c := range cols {
-				if decls[i] = byName[c.Name]; decls[i] == "" {
+				if decls[i] = wideDecl(byName[c.Name]); decls[i] == "" {
 					ok = false
 				}
 			}

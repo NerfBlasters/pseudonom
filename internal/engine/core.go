@@ -30,9 +30,10 @@ import (
 const maxAttempts = 48
 
 // claim identifies a value in the engine's tables by a 64-bit keyed hash
-// rather than by the value itself. With ten million values the chance that
-// any two share a hash is about three in a million; if it happens, one value
-// gets its second-choice replacement or, at worst, shares one.
+// (SipHash) rather than by the value itself. With ten million values the
+// chance that any two share a hash by accident is about three in a million;
+// if it happens, one value gets its second-choice replacement or, at worst,
+// shares one. It cannot be made to happen without the key.
 type claim = uint64
 
 // Engine is a keyed, deterministic value mapper. It is safe for concurrent use.
@@ -44,7 +45,7 @@ type Engine struct {
 
 	mu     sync.Mutex
 	owners map[string]map[claim]claim
-	salt   [2]uint64 // keys the hashes behind claims
+	salt   [4]uint64 // keys the hashes behind claims: two for digest, two for check
 	subs   map[string]*Engine
 	memo   map[string]*memoTable
 	names  map[string]string // see nameToken
@@ -65,7 +66,9 @@ func NewWithLists(key []byte, lists *data.Lists) *Engine {
 	}
 	e := &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
 	s := e.seed("claims", "", 0)
-	e.salt = [2]uint64{binary.LittleEndian.Uint64(s[:8]), binary.LittleEndian.Uint64(s[8:16])}
+	for i := range e.salt {
+		e.salt[i] = binary.LittleEndian.Uint64(s[8*i:])
+	}
 	return e
 }
 
@@ -100,40 +103,59 @@ func (e *Engine) rng(ns, input string, attempt int) *rand.Rand {
 	return rand.New(rand.NewChaCha8(e.seed(ns, input, attempt)))
 }
 
-// digest hashes a value for the claim tables. The hash is keyed, so that
-// it is the same from run to run but cannot be steered by the data.
-func (e *Engine) digest(s string) claim { return hash64(e.salt[0], s) }
+// digest hashes a value for the claim tables. The hash is keyed with the
+// secret key, so it is the same from run to run, and nobody who lacks the
+// key can construct two values that share one.
+func (e *Engine) digest(s string) claim { return siphash(e.salt[0], e.salt[1], s) }
 
-// hash64 is a fast 64-bit hash in the style of MurmurHash3. It guards no
-// secret; it only has to spread values evenly.
-func hash64(seed uint64, s string) uint64 {
-	const c1, c2 = 0x87c37b91114253d5, 0x4cf5ad432745937f
-	h := seed ^ uint64(len(s))*0x9e3779b97f4a7c15
-	mix := func(k uint64) {
-		k *= c1
-		k = bits.RotateLeft64(k, 31)
-		k *= c2
-		h ^= k
-		h = bits.RotateLeft64(h, 27)*5 + 0x52dce729
+// check is a second, independently keyed hash of a value; see memoTable.
+func (e *Engine) check(s string) uint64 { return siphash(e.salt[2], e.salt[3], s) }
+
+// siphash is SipHash-2-4, a keyed pseudo-random function made for hashing
+// short inputs. Unlike a plain fast hash, its collisions cannot be found
+// without the key.
+func siphash(k0, k1 uint64, s string) uint64 {
+	v0, v1, v2, v3 := k0^0x736f6d6570736575, k1^0x646f72616e646f6d, k0^0x6c7967656e657261, k1^0x7465646279746573
+	round := func() {
+		v0 += v1
+		v1 = bits.RotateLeft64(v1, 13)
+		v1 ^= v0
+		v0 = bits.RotateLeft64(v0, 32)
+		v2 += v3
+		v3 = bits.RotateLeft64(v3, 16)
+		v3 ^= v2
+		v0 += v3
+		v3 = bits.RotateLeft64(v3, 21)
+		v3 ^= v0
+		v2 += v1
+		v1 = bits.RotateLeft64(v1, 17)
+		v1 ^= v2
+		v2 = bits.RotateLeft64(v2, 32)
 	}
+	n := len(s)
 	for len(s) >= 8 {
-		mix(uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
-			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56)
+		m := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		v3 ^= m
+		round()
+		round()
+		v0 ^= m
 		s = s[8:]
 	}
-	if len(s) > 0 {
-		var k uint64
-		for i := 0; i < len(s); i++ {
-			k |= uint64(s[i]) << (8 * i)
-		}
-		mix(k)
+	m := uint64(n) << 56
+	for i := 0; i < len(s); i++ {
+		m |= uint64(s[i]) << (8 * i)
 	}
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	h *= 0xc4ceb9fe1a85ec53
-	h ^= h >> 33
-	return h
+	v3 ^= m
+	round()
+	round()
+	v0 ^= m
+	v2 ^= 0xff
+	round()
+	round()
+	round()
+	round()
+	return v0 ^ v1 ^ v2 ^ v3
 }
 
 // memoTable remembers a string per value in little space: the strings sit
@@ -536,10 +558,16 @@ func abs(n int) int {
 func foldsToASCII(s string) bool { return isLatin(s) && isASCII(fold(s)) }
 
 // styled re-cases alias like src and carries src's accented letters over.
+// If that would rebuild src itself (the alias differed from it only where
+// an accent landed) the accents are left off instead: a replacement must
+// never be the value it replaces.
 func styled(src, alias string) string {
 	out := styleLike(src, alias)
-	if !isASCII(src) {
-		out = carryAccents(src, out)
+	if isASCII(src) {
+		return out
+	}
+	if acc := carryAccents(src, out); !strings.EqualFold(acc, src) {
+		return acc
 	}
 	return out
 }

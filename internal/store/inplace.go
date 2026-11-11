@@ -378,14 +378,22 @@ func (t *Target) updateSetSQL(table string, set []Column, keys []string, types [
 	return q.String()
 }
 
-// pgTypes returns the type of every column of a table as PostgreSQL itself
-// writes it ("character varying(40)", "numeric(12,2)"), ready to cast to.
+// pgTypes returns the type of every column of a table, ready to cast to.
+//
+// It is the bare type, with no length or precision: casting to "varchar(4)"
+// would quietly cut a longer value down to four characters, where assigning
+// a plain varchar to that column fails as it should. Types whose bare name
+// means a length of one ("bit") are left out, which sends the table down
+// the row-by-row path.
 func (t *Target) pgTypes(ctx context.Context, table string) (map[string]string, error) {
 	if m, ok := t.types[table]; ok {
 		return m, nil
 	}
-	rows, err := t.db.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod)
-		FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`, t.d.table(table))
+	rows, err := t.db.QueryContext(ctx, `SELECT a.attname,
+			CASE WHEN ty.typname IN ('bit') THEN ''
+			     ELSE quote_ident(n.nspname) || '.' || quote_ident(ty.typname) END
+		FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_namespace n ON n.oid = ty.typnamespace
+		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`, t.d.table(table))
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +448,7 @@ func (t *Target) updateSet(ctx context.Context, table string, set []Column, keys
 		}
 		for _, ty := range types {
 			if ty == "" {
-				return fmt.Errorf("could not find the type of a column of %s", table)
+				return fmt.Errorf("a column of %s has a type the multi-row form does not cover", table)
 			}
 		}
 	}
@@ -505,6 +513,13 @@ func (t *Target) updateJSON(ctx context.Context, table string, set []Column, key
 		}
 		if decls[i] = byName[name]; decls[i] == "" {
 			return fmt.Errorf("column %s has a type the JSON form does not cover", name)
+		}
+		if i >= len(keys) {
+			// A new value is read at full width, so that one too long for
+			// its column is refused on assignment rather than cut short
+			// here. Keys are the table's own values and keep their exact
+			// type, which lets the join use the key's index.
+			decls[i] = wideDecl(decls[i])
 		}
 	}
 	vals := make([]any, 0, len(changes)*width)

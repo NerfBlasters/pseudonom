@@ -562,20 +562,139 @@ func TestMemoTableAndHash(t *testing.T) {
 		t.Error("an absent value was answered")
 	}
 
+	// SipHash-2-4 reference vector: key 00..0f, message 00..0e.
+	msg := make([]byte, 15)
+	for i := range msg {
+		msg[i] = byte(i)
+	}
+	if got := siphash(0x0706050403020100, 0x0f0e0d0c0b0a0908, string(msg)); got != 0xa129ca6149be45e5 {
+		t.Fatalf("siphash reference vector: %#x", got)
+	}
 	seen := map[uint64]string{}
 	for i := 0; i < 200000; i++ {
 		s := fmt.Sprintf("user%d@corp.example", i)
-		h := hash64(1, s)
+		h := siphash(1, 2, s)
 		if prev, dup := seen[h]; dup {
 			t.Fatalf("%q and %q hash alike", prev, s)
 		}
 		seen[h] = s
 	}
-	if hash64(1, "abc") == hash64(2, "abc") || hash64(1, "abc") == hash64(1, "abd") || hash64(1, "") == hash64(1, "\x00") {
-		t.Error("hash64 ignores its seed or input")
+	if siphash(1, 2, "abc") == siphash(3, 2, "abc") || siphash(1, 2, "abc") == siphash(1, 2, "abd") || siphash(1, 2, "") == siphash(1, 2, "\x00") {
+		t.Error("siphash ignores its key or input")
+	}
+	// A pair that collided under every seed of the hash this replaced.
+	e := eng()
+	if e.digest("dimeeaa") == e.digest("jvcqa9xg") || e.check("dimeeaa") == e.check("jvcqa9xg") {
+		t.Error("the known colliding pair still collides")
+	}
+	e.username(&Ctx{Rec: oneName("dimeeaa")}, "dimeeaa")
+	if a, b := e.username(nil, "jvcqa9xg"), eng().username(nil, "jvcqa9xg"); a != b {
+		t.Errorf("an unrelated username was answered from another's memo: %q, want %q", a, b)
 	}
 	// The same key gives the same hashes, so runs agree with each other.
 	if eng().digest("a@b.example") != eng().digest("a@b.example") {
 		t.Error("claims differ between engines with one key")
+	}
+}
+
+type oneName string
+
+func (n oneName) Role(_, role string) (string, bool) {
+	if role == RoleGiven {
+		return string(n), true
+	}
+	return "", false
+}
+
+// A permutation may have fixed points; the one used here must not, or about
+// one value in every space would be written out unchanged.
+func TestPermutationMovesEveryValue(t *testing.T) {
+	e := eng()
+	for _, radices := range [][]int{{10, 10, 10}, {2, 10, 10}, {7, 3}, {1, 10, 10}, {10, 1}, {26, 10, 16}, {898, 3}} {
+		size := 1
+		for _, r := range radices {
+			size *= r
+		}
+		seen := map[string]bool{}
+		vals := make([]int, len(radices))
+		for n := 0; n < size; n++ {
+			x := n
+			for i := len(radices) - 1; i >= 0; i-- {
+				vals[i] = x % radices[i]
+				x /= radices[i]
+			}
+			out := e.permute("t", radices, vals)
+			key := fmt.Sprint(out)
+			if seen[key] {
+				t.Fatalf("radices %v: %v reached twice", radices, out)
+			}
+			seen[key] = true
+			if key == fmt.Sprint(vals) {
+				t.Fatalf("radices %v: %v maps to itself", radices, vals)
+			}
+			for i, v := range out {
+				if v < 0 || v >= radices[i] {
+					t.Fatalf("radices %v: %v is out of range", radices, out)
+				}
+			}
+		}
+		if len(seen) != size {
+			t.Fatalf("radices %v: %d outputs for %d inputs", radices, len(seen), size)
+		}
+	}
+	// A card number that came out unchanged before this was fixed.
+	if out := e.creditCard("4111114718621"); out == "4111114718621" || !luhnValid(out) {
+		t.Errorf("card became %q", out)
+	}
+	for i := 0; i < 3000; i++ {
+		for _, v := range []string{fmt.Sprintf("%07d", i), fmt.Sprintf("AB-%04d", i), fmt.Sprintf("(312) 555-%04d", i)} {
+			if e.scramble("scramble", v) == v || (v[0] == '(' && e.phone(v) == v) {
+				t.Fatalf("%q came out unchanged", v)
+			}
+		}
+	}
+}
+
+// Putting the accents back must never rebuild the original name.
+func TestAccentsCannotRestoreTheOriginal(t *testing.T) {
+	lists, err := data.NewLists(map[string][]string{data.ListGiven: {"ina"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewWithLists([]byte("unit-test-key-0123456789"), lists)
+	for _, in := range []string{"Úna", "úna", "ÚNA", "áá", "Éé", "Íñá"} {
+		out := e.givenName(in)
+		if strings.EqualFold(out, in) {
+			t.Errorf("%q came back as %q", in, out)
+		}
+		if utf8.RuneCountInString(out) != utf8.RuneCountInString(in) {
+			t.Errorf("%q -> %q changed length", in, out)
+		}
+	}
+	if e.Collisions > 3 {
+		t.Errorf("%d collisions", e.Collisions)
+	}
+	// Different names stay different once accents are back on, even when
+	// their plain replacements differ only where the accent lands.
+	e = eng()
+	seen := map[string]string{}
+	for i := 0; i < 4000; i++ {
+		in := "Mar" + string(rune('a'+i%26)) + "í" + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26))
+		out := e.givenName(in)
+		if prev, dup := seen[out]; dup {
+			t.Fatalf("%q and %q both became %q", prev, in, out)
+		}
+		seen[out] = in
+		if !strings.ContainsRune(strings.ToLower(out), 'í') || out == in {
+			t.Fatalf("%q -> %q", in, out)
+		}
+	}
+	for _, v := range []string{"Café", "Société"} {
+		if out := e.company(v); strings.EqualFold(out, v) {
+			t.Errorf("company word %q unchanged", v)
+		}
+	}
+	if styled("Úna", "ina") != "Ina" {
+		t.Errorf("styled should drop the accent rather than rebuild the original, got %q", styled("Úna", "ina"))
 	}
 }

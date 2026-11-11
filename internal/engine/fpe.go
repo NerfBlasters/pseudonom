@@ -133,11 +133,34 @@ func (e *Engine) permute(ns string, radices, vals []int) []int {
 	}
 	left, modL := pack(0, mid)
 	right, modR := pack(mid, len(vals))
+	one := big.NewInt(1)
+	if modL.Cmp(one) == 0 && modR.Cmp(one) == 0 {
+		return append(out[:0], vals...) // a space of one value
+	}
+	// A Feistel network is a permutation, and a permutation may map a value
+	// to itself: about one value in every space would come out unchanged.
+	// So the network is not used directly. The value is encrypted, moved on
+	// by one (wrapping round the whole space), and decrypted again. That is
+	// still a permutation, and since every value moves to its successor in
+	// the encrypted order, none can stay where it is.
 	for round := 0; round < feistelRounds; round++ {
 		if round%2 == 0 {
 			left.Add(left, e.roundValue(tweak, round, right, modL)).Mod(left, modL)
 		} else {
 			right.Add(right, e.roundValue(tweak, round, left, modR)).Mod(right, modR)
+		}
+	}
+	if right.Add(right, one).Cmp(modR) == 0 {
+		right.SetInt64(0)
+		if left.Add(left, one).Cmp(modL) == 0 {
+			left.SetInt64(0)
+		}
+	}
+	for round := feistelRounds - 1; round >= 0; round-- {
+		if round%2 == 0 {
+			left.Sub(left, e.roundValue(tweak, round, right, modL)).Mod(left, modL)
+		} else {
+			right.Sub(right, e.roundValue(tweak, round, left, modR)).Mod(right, modR)
 		}
 	}
 	unpack := func(v *big.Int, lo, hi int) {

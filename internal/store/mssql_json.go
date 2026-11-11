@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // SQL Server takes a long time to compile a statement with hundreds of
@@ -68,6 +69,19 @@ func mssqlDecls(ctx context.Context, q querier, object string) (map[string]strin
 	return out, rows.Err()
 }
 
+// wideDecl widens a string declaration to nvarchar(max). OPENJSON converts
+// each value to the type it is declared with, and converting to a shorter
+// string type truncates without a word; read at full width, an over-long
+// value instead reaches the column and is refused there.
+func wideDecl(decl string) string {
+	for _, p := range []string{"char", "varchar", "nchar", "nvarchar"} {
+		if strings.HasPrefix(decl, p+"(") {
+			return "nvarchar(max)"
+		}
+	}
+	return decl
+}
+
 // jsonRows encodes rows of width values each as a JSON array of arrays.
 // decls gives the declared type of each position, which decides how a time
 // is written. It fails on a value that has no exact JSON form.
@@ -88,6 +102,10 @@ func jsonRows(vals []any, width int, decls []string) (string, error) {
 		case nil:
 			b.WriteString("null")
 		case string:
+			if !utf8.ValidString(x) {
+				// json.Marshal would replace the bad bytes and say nothing.
+				return "", fmt.Errorf("text that is not valid UTF-8 cannot be sent as JSON")
+			}
 			enc, err := json.Marshal(x)
 			if err != nil {
 				return "", err
