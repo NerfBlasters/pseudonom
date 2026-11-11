@@ -125,14 +125,14 @@ func (e *Engine) placeWords(v string) string {
 			continue
 		}
 		n := utf8.RuneCountInString(t.text)
-		if !isASCII(t.text) || n == 1 {
+		if !foldsToASCII(t.text) || n == 1 {
 			b.WriteString(e.scramble("place:script", t.text))
 			continue
 		}
-		alias := e.mapInjective("place", strings.ToLower(t.text), func(r *rand.Rand, _ int) string {
+		alias := e.mapInjective("place", fold(t.text), func(r *rand.Rand, _ int) string {
 			return synthWord(r, n)
 		})
-		b.WriteString(styleLike(t.text, alias))
+		b.WriteString(styled(t.text, alias))
 	}
 	return b.String()
 }
@@ -238,13 +238,13 @@ func (e *Engine) street(v string) string {
 				b.WriteString(styleLike(t.text, e.pick("street:letter", lc, func(r *rand.Rand) string {
 					return string(scrambleRune(r, []rune(lc)[0]))
 				})))
-			case !isASCII(t.text):
+			case !foldsToASCII(t.text):
 				b.WriteString(e.scramble("street:script", t.text))
 			default:
-				alias := e.mapInjective("street", lc, func(r *rand.Rand, attempt int) string {
+				alias := e.mapInjective("street", fold(t.text), func(r *rand.Rand, attempt int) string {
 					return poolWord(r, e.lists.Streets, n, attempt)
 				})
-				b.WriteString(styleLike(t.text, alias))
+				b.WriteString(styled(t.text, alias))
 			}
 		default:
 			b.WriteString(t.text)

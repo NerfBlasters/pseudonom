@@ -886,7 +886,7 @@ function viewLists() {
       w.notice ? h("p", { class: "note ok", role: "status" }, w.notice) : null,
       cur.used_by.length ? h("p", {}, h("span", { class: "muted" }, "Used by: "), cur.used_by.map((n, i) => [i ? ", " : "", patternInfo(n).label])) : null,
       cur.editable ? [
-        h("p", { class: "muted" }, "A value is replaced by a word of the same length, so what matters is how many words there are of each length. Where a length has none, or all of them are already taken by other values, a made-up word is used instead."),
+        h("p", { class: "muted" }, "A value is replaced by a word of the same length, so what matters is how many words there are of each length. A length with fewer than 75 is topped up by joining two shorter words (of three letters or more) to make that length. Only lengths under six, which cannot be split, can run out; then a made-up word is used."),
         h("div", { class: "hist", "aria-label": "Words by length" }, lens.flatMap((n) => [
           h("span", {}, n + (n === 1 ? " letter" : " letters")), h("div", {}, h("div", { class: "b", style: "width:" + (100 * cur.by_length[n] / most).toFixed(1) + "%" })), h("span", {}, cur.by_length[n].toLocaleString())])),
       ] : null,

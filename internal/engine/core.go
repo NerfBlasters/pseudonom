@@ -243,14 +243,62 @@ func synthWord(r *rand.Rand, n int) string {
 	return string(b)
 }
 
+// wantChoices is how many candidates a word length should offer. A length
+// with fewer real words is topped up with pairs of shorter words joined
+// together ("annmarie", "oakridge"), so that values of an unusual length
+// still get readable, distinct replacements instead of made-up letters.
+const wantChoices = 75
+
+// minPart is the shortest word used as half of a joined pair.
+const minPart = 3
+
+// pairWord joins two pool words whose lengths add up to n. Every way of
+// splitting n is weighted by the number of pairs it offers. It returns ""
+// when no split has words on both sides.
+func pairWord(r *rand.Rand, pool *data.Pool, n int) string {
+	total := 0
+	for k := minPart; k <= n-minPart; k++ {
+		total += len(pool.ByLen[k]) * len(pool.ByLen[n-k])
+	}
+	if total == 0 {
+		return ""
+	}
+	x := r.IntN(total)
+	for k := minPart; k <= n-minPart; k++ {
+		a, b := pool.ByLen[k], pool.ByLen[n-k]
+		if c := len(a) * len(b); x < c {
+			return a[x/len(b)] + b[x%len(b)]
+		} else {
+			x -= c
+		}
+	}
+	return ""
+}
+
 // poolWord returns a pool word with exactly n letters. Early attempts draw
 // from the pool; later ones synthesize, so the search always terminates with
-// a fresh candidate even after the pool's bucket for that length is used up.
-// A short bucket (a small list of your own, say) is given more draws, since
-// each one is likelier to land on a word that is already taken.
+// a fresh candidate even after the pool's choices for that length are used
+// up. Where the pool has fewer than wantChoices words of the length, real
+// words are drawn in proportion to how many there are and joined pairs make
+// up the rest.
 func poolWord(r *rand.Rand, pool *data.Pool, n, attempt int) string {
-	if bucket := pool.ByLen[n]; len(bucket) > 0 && (attempt < 4 || (attempt < 20 && len(bucket) < 200)) {
-		return bucket[r.IntN(len(bucket))]
+	bucket := pool.ByLen[n]
+	if len(bucket) >= wantChoices {
+		if attempt < 4 {
+			return bucket[r.IntN(len(bucket))]
+		}
+		return synthWord(r, n)
+	}
+	if attempt < 20 {
+		if len(bucket) > 0 && r.IntN(wantChoices) < len(bucket) {
+			return bucket[r.IntN(len(bucket))]
+		}
+		if w := pairWord(r, pool, n); w != "" {
+			return w
+		}
+		if len(bucket) > 0 {
+			return bucket[r.IntN(len(bucket))]
+		}
 	}
 	return synthWord(r, n)
 }
@@ -333,16 +381,74 @@ func isLatin(s string) bool {
 	return true
 }
 
-// carryAccents re-introduces non-ASCII letters at the positions where the
-// source had them, so a sanitized "José" still exercises multi-byte handling.
-func carryAccents(r *rand.Rand, src, alias string) string {
+// carryAccents puts the accented letters of src into alias, so that a
+// replacement exercises the same characters as the value it stands for.
+// Each accented letter goes where the alias has its plain form (the í of
+// "María" onto an i); failing that it takes the place of the nearest letter
+// of the same kind, vowel for vowel and consonant for consonant. Either way
+// the very same character appears in the result, in the alias's case.
+func carryAccents(src, alias string) string {
 	s, a := []rune(src), []rune(alias)
-	for i := range a {
-		if i < len(s) && s[i] >= 0x80 && unicode.IsLetter(s[i]) {
-			a[i] = scrambleRune(r, s[i])
+	used := make([]bool, len(a))
+	nearest := func(i int, ok func(rune) bool) int {
+		best := -1
+		for j, c := range a {
+			if used[j] || c >= 0x80 || !unicode.IsLetter(c) || !ok(unicode.ToLower(c)) {
+				continue
+			}
+			if d, bd := abs(j-i), abs(best-i); best < 0 || d < bd {
+				best = j
+			}
 		}
+		return best
+	}
+	for i, c := range s {
+		if c < 0x80 || !unicode.IsLetter(c) {
+			continue
+		}
+		base, known := accentFold[unicode.ToLower(c)]
+		j := -1
+		if known {
+			j = nearest(i, func(x rune) bool { return x == base })
+			if j < 0 {
+				v := strings.ContainsRune(vowels, base)
+				j = nearest(i, func(x rune) bool { return strings.ContainsRune(vowels, x) == v })
+			}
+		}
+		if j < 0 {
+			j = nearest(i, func(rune) bool { return true })
+		}
+		if j < 0 {
+			continue
+		}
+		if unicode.IsUpper(a[j]) {
+			a[j] = unicode.ToUpper(c)
+		} else {
+			a[j] = unicode.ToLower(c)
+		}
+		used[j] = true
 	}
 	return string(a)
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// foldsToASCII reports whether s is Latin text whose accents all have a
+// plain form, so that it can be replaced by a list word and re-accented.
+func foldsToASCII(s string) bool { return isLatin(s) && isASCII(fold(s)) }
+
+// styled re-cases alias like src and carries src's accented letters over.
+func styled(src, alias string) string {
+	out := styleLike(src, alias)
+	if !isASCII(src) {
+		out = carryAccents(src, out)
+	}
+	return out
 }
 
 // token is a run of letters, a run of digits, or a run of anything else.

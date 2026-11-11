@@ -66,6 +66,14 @@ PSEUDONOM_KEY=$(pseudonom keygen) pseudonom run -c examples/pseudonom.yaml
 - **Length, case and punctuation.** Replacements have the same number of
   characters, the same UPPER / lower / Title casing, and every space, hyphen,
   apostrophe and bracket where it was. Fixed-width columns keep fitting.
+- **Accented characters.** A name, company, street or place written with
+  accented Latin letters keeps exactly those characters: `María` might become
+  `Emíka`, `Gonçalves` `Wençworth`. The accented letter lands on its plain
+  form if the replacement has one, otherwise on the nearest vowel (for a
+  vowel) or consonant, so a replacement can stop being a dictionary word.
+  The same name with and without its accent gets the same replacement apart
+  from the accent. Other scripts (Cyrillic, Greek, CJK and so on) are
+  replaced character by character within the same script.
 - **Validity.** City, state and ZIP still agree. Card numbers keep their
   issuer prefix and Luhn validity. SSNs are structurally valid. UUIDs keep
   their version. Private IP addresses stay in their private range.
@@ -137,7 +145,7 @@ drawn from lists built into the program:
 | --- | --- | --- |
 | `given` | first names, and the first-name part of emails and usernames | 2,848 U.S. Census first names |
 | `family` | surnames, likewise | 6,000 U.S. Census surnames |
-| `streets` | the name part of a street address | 122 words |
+| `streets` | the name part of a street address | 384 words |
 | `adjectives`, `nouns` | joined to make company and domain words (`bluekite`) | 74 and 79 words |
 | `places` | city and ZIP code replacements | every US ZIP code with its city and state; read-only |
 
@@ -164,9 +172,12 @@ Two things to know:
   gives different replacements. Change lists before sanitized data is shared,
   not between runs that have to agree, and commit the list files with the
   config.
-- **A value is replaced by a word of its own length**, so a list needs words
-  of every common length. Where a length has no words, or they are all taken
-  by other values, a made-up word of that length is used instead. The Word
+- **A value is replaced by a word of its own length**, so what matters is
+  how many words a list has of each length. Where a length has fewer than 75,
+  the choices are topped up by joining two shorter words of three letters or
+  more (`annmarie`, `oakridge`), so long values still get readable, distinct
+  replacements. Lengths under six cannot be split; if their words are all
+  taken by other values, a made-up word of that length is used. The Word
   lists page shows how many words there are of each length.
 
 Replacing a name list does not stop the built-in names being recognized as

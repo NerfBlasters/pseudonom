@@ -82,11 +82,7 @@ func (e *Engine) nameToken(ns string, pool *data.Pool, tok string) string {
 		}
 		return w
 	})
-	out := styleLike(tok, alias)
-	if !isASCII(tok) {
-		out = carryAccents(e.rng(ns+":accent", cf, 0), tok, out)
-	}
-	return out
+	return styled(tok, alias)
 }
 
 // nameWords maps every word of a name in one namespace, keeping separators
@@ -697,13 +693,13 @@ func (e *Engine) company(v string) string {
 				b.WriteString(t.text)
 			case n == 1:
 				b.WriteString(e.scramble("company:initial", t.text))
-			case !isASCII(t.text):
+			case !foldsToASCII(t.text):
 				b.WriteString(e.scramble("company:script", t.text))
 			default:
-				alias := e.mapInjective("company", lc, func(r *rand.Rand, attempt int) string {
+				alias := e.mapInjective("company", fold(t.text), func(r *rand.Rand, attempt int) string {
 					return poolWord(r, e.lists.Compounds, n, attempt)
 				})
-				b.WriteString(styleLike(t.text, alias))
+				b.WriteString(styled(t.text, alias))
 			}
 		case 'D':
 			b.WriteString(e.number(t.text))

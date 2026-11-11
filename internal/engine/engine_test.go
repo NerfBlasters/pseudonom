@@ -2,9 +2,11 @@ package engine
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/NerfBlasters/pseudonom/internal/data"
@@ -355,5 +357,104 @@ func TestEmptyAndUnknown(t *testing.T) {
 	}
 	if out := e.Apply("date", nil, "sometime in May"); out == "sometime in May" {
 		t.Errorf("an unparseable date was passed through unchanged")
+	}
+}
+
+func TestAccentedLettersAreCarriedOver(t *testing.T) {
+	for _, c := range []struct{ src, alias, want string }{
+		{"María", "Emika", "Emíka"},             // the same letter is in the alias: it gets the accent
+		{"María", "Elroy", "Elríy"},             // otherwise the nearest vowel becomes that character
+		{"Gonçalves", "Wentworth", "Wençworth"}, // and a consonant replaces a consonant
+		{"Núñez", "Nunes", "Núñes"},
+		{"ÉMILE", "ELROY", "ÉLROY"},
+		{"Zoë", "Guy", "Gëy"},
+	} {
+		if got := carryAccents(c.src, c.alias); got != c.want {
+			t.Errorf("carryAccents(%q, %q) = %q, want %q", c.src, c.alias, got, c.want)
+		}
+	}
+	e := eng()
+	for _, name := range []string{"María", "José", "Renée", "Jürgen", "Björn", "François", "Łukasz", "Siân", "Åsa", "Žofia", "Ñandú"} {
+		for _, out := range []string{e.givenName(name), e.familyName(name), e.fullName(name + " " + name)} {
+			if utf8.RuneCountInString(out) != utf8.RuneCountInString(name) && !strings.Contains(out, " ") {
+				t.Errorf("%q -> %q changed length", name, out)
+			}
+			for _, r := range name {
+				if r >= 0x80 && !strings.ContainsRune(strings.ToLower(out), unicode.ToLower(r)) {
+					t.Errorf("%q -> %q lost %q", name, out, r)
+				}
+			}
+		}
+	}
+	// With and without the accent is the same name, so it gets the same
+	// replacement apart from the accent.
+	a, b := []rune(e.givenName("María")), []rune(e.givenName("Maria"))
+	for i := range a {
+		if len(a) != len(b) || (a[i] != b[i] && a[i] != 'í') {
+			t.Fatalf("María -> %q but Maria -> %q", string(a), string(b))
+		}
+	}
+	// Accented words in companies, streets and foreign place names are
+	// replaced by list words too, rather than letter by letter.
+	for in, out := range map[string]string{"Café Société": e.company("Café Société"), "12 Rue Élysée": e.street("12 Rue Élysée"), "São Paulo": e.city(&Ctx{}, "São Paulo")} {
+		for _, r := range in {
+			if r >= 0x80 && !strings.ContainsRune(strings.ToLower(out), unicode.ToLower(r)) {
+				t.Errorf("%q -> %q lost %q", in, out, r)
+			}
+		}
+		if n := strings.Count(out, "é") + strings.Count(out, "É") + strings.Count(out, "ã"); n != strings.Count(in, "é")+strings.Count(in, "É")+strings.Count(in, "ã") {
+			t.Errorf("%q -> %q has a different number of accented letters", in, out)
+		}
+	}
+}
+
+func TestShortBucketsAreToppedUpWithJoinedWords(t *testing.T) {
+	e := eng()
+	pool := e.lists.Given
+	if len(pool.ByLen[12]) >= wantChoices || len(pool.ByLen[6]) < wantChoices {
+		t.Skip("the built-in list no longer has the shape this test assumes")
+	}
+	isWord := func(w string) bool {
+		for _, b := range pool.ByLen[len(w)] {
+			if b == w {
+				return true
+			}
+		}
+		return false
+	}
+	isPair := func(w string) bool {
+		for k := minPart; k <= len(w)-minPart; k++ {
+			if isWord(w[:k]) && isWord(w[k:]) {
+				return true
+			}
+		}
+		return false
+	}
+	// 300 different twelve-letter names: each gets its own replacement, of
+	// twelve letters, made of list words rather than random letters.
+	seen := map[string]bool{}
+	for i := 0; i < 300; i++ {
+		in := "Maximilian" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		out := e.givenName(in)
+		if len(out) != 12 || seen[out] {
+			t.Fatalf("%q -> %q: wrong length or repeated", in, out)
+		}
+		seen[out] = true
+		if lc := strings.ToLower(out); !isWord(lc) && !isPair(lc) {
+			t.Errorf("%q -> %q is not a list word or two joined", in, out)
+		}
+	}
+	if e.Collisions != 0 {
+		t.Errorf("%d collisions", e.Collisions)
+	}
+	// A length with plenty of words is never joined.
+	for i := 0; i < 200; i++ {
+		if out := strings.ToLower(e.givenName("Qqqqq" + string(rune('a'+i%26)))); len(out) == 6 && !isWord(out) && i < 26 {
+			t.Errorf("six-letter name became %q, which is not in the list", out)
+		}
+	}
+	// Too short to split: falls back to made-up words once the real ones run out.
+	if w := pairWord(rand.New(rand.NewPCG(1, 2)), pool, 5); w != "" {
+		t.Errorf("a five-letter word was joined from parts: %q", w)
 	}
 }
