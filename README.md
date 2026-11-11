@@ -469,11 +469,11 @@ machine, with each database server in Docker on the same machine.
 
 | | Copy | In place | Peak memory |
 | --- | --- | --- | --- |
-| CSV (customers only) | 17,900 rows/s | | 293 MB |
-| SQLite | 29,600 rows/s | 23,600 rows/s | 330 MB |
-| PostgreSQL 16 | 19,900 rows/s | 22,900 rows/s | 319 MB |
-| MariaDB 11 | 24,300 rows/s | 20,800 rows/s | 320 MB |
-| SQL Server 2022 | 21,000 rows/s | 22,700 rows/s | 315 MB |
+| CSV (customers only) | 13,300 rows/s | | 292 MB |
+| SQLite | 26,200 rows/s | 23,600 rows/s | 346 MB |
+| PostgreSQL 16 | 19,800 rows/s | 22,900 rows/s | 330 MB |
+| MariaDB 11 | 23,300 rows/s | 19,600 rows/s | 331 MB |
+| SQL Server 2022 | 20,900 rows/s | 18,600 rows/s | 329 MB |
 
 So a run of this shape takes roughly a minute per million rows. After every
 run the script checks that each order still carries its customer's email,
