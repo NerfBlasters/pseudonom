@@ -218,6 +218,48 @@ func TestServers(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), "wrong-Passw0rd-xyz") {
 				t.Errorf("bad credentials: %v", err)
 			}
+			// In place: sanitize the source clone itself, schema untouched.
+			t.Run("in place", func(t *testing.T) {
+				ip := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: s.kind},
+					Tables: []config.Table{cfg.Tables[0], cfg.Tables[1]}}
+				tenv := env(map[string]string{"PSEUDONOM_TARGET_DSN": srcDSN})
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv}); err == nil || !strings.Contains(err.Error(), "--confirm-database psn_src") {
+					t.Fatalf("unconfirmed: %v", err)
+				}
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_out"}); err == nil || !strings.Contains(err.Error(), "refusing") {
+					t.Fatalf("wrong database confirmed: %v", err)
+				}
+				var still int
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE first_name = 'Alice'`).Scan(&still)
+				if still != 1 {
+					t.Fatal("a refused run modified the database")
+				}
+				rep, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_src"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rep.Database != "psn_src" || rep.Tables[0].Updated != 3 || rep.Tables[1].Updated != 3 {
+					t.Errorf("report: %+v", rep.Tables)
+				}
+				// Same key, so the clone now holds exactly what the copy did.
+				var f2, l2, e2, z2, c2, d2, u2 sql.NullString
+				var av []byte
+				src.QueryRow(`SELECT first_name, last_name, email, zip, city, CAST(dob AS CHAR(10)), CAST(uid AS CHAR(36)), avatar FROM customers WHERE id = 1`).
+					Scan(&f2, &l2, &e2, &z2, &c2, &d2, &u2, &av)
+				if f2 != first || l2 != last || e2 != email || z2 != zip || c2 != city || d2 != dob || !strings.EqualFold(u2.String, uid.String) || string(av) != "\xde\xad\xbe\xef" {
+					t.Errorf("in place differs from copy: %v %v %v %v %v %v %v", f2, l2, e2, z2, c2, d2, u2)
+				}
+				var joined, nulls, leaked int
+				src.QueryRow(`SELECT COUNT(*) FROM orders o JOIN customers c ON c.email = o.customer_email`).Scan(&joined)
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE id = 3 AND email IS NULL AND dob IS NULL AND uid IS NULL AND created_at IS NULL`).Scan(&nulls)
+				src.QueryRow(`SELECT COUNT(*) FROM customers WHERE email LIKE '%northwind%' OR last_name = 'Johnson' OR city = 'Springfield'`).Scan(&leaked)
+				if joined != 2 || nulls != 1 || leaked != 0 {
+					t.Errorf("joined %d, nulls kept %d, leaked %d", joined, nulls, leaked)
+				}
+				if _, err := Run(context.Background(), ip, Options{Getenv: tenv, ConfirmDatabase: "psn_src"}); err == nil || !strings.Contains(err.Error(), "already been sanitized") {
+					t.Errorf("second run: %v", err)
+				}
+			})
 		})
 	}
 }

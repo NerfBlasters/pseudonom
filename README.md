@@ -163,9 +163,89 @@ variable name, if your pipeline already uses other names.
     PSEUDONOM_OUTPUT_DSN: ${{ secrets.DEV_DB_DSN }}
 ```
 
+For the clone, sanitize, promote pattern, see
+[Sanitizing a database in place](#sanitizing-a-database-in-place).
+
 `run` exits non-zero on any error. `--dry-run` reads and transforms
 everything and writes nothing. `--report` writes per-column counts of values
 replaced, left unchanged and empty.
+
+## Sanitizing a database in place
+
+Copy mode writes sanitized rows somewhere new. In-place mode instead rewrites
+a database where it is, which keeps everything a copy cannot carry over:
+constraints, indexes, views, triggers, sequences and grants.
+
+It is meant for a disposable clone, never for production itself:
+
+1. Clone production to a staging database (restore a backup, or your
+   platform's clone or branch feature).
+2. Sanitize the clone in place.
+3. Promote the clone to the dev environment (rename it, repoint dev at it, or
+   dump and restore it).
+
+```yaml
+version: 1
+mode: in_place
+target:
+  type: postgres            # sqlite, mysql, postgres, mssql
+tables:
+  - name: customers
+    columns:
+      - {name: id, pattern: keep}
+      - {name: email, pattern: email}
+  - name: audit_log
+    truncate: true          # delete every row instead of rewriting them
+  - name: products
+    columns:
+      - {name: sku, pattern: keep}
+      - {name: title, pattern: keep}
+```
+
+```bash
+PSEUDONOM_TARGET_DSN=postgres://user:pass@staging-host:5432/app_staging \
+  pseudonom run -c pseudonom.yaml --confirm-database app_staging
+```
+
+`pseudonom scan --type postgres --in-place` writes a starting config, and the
+web UI offers "This database, in place" as an output.
+
+Because this destroys the original values, the mode is fenced in:
+
+- **Its own connection variables.** It reads `PSEUDONOM_TARGET_*` only. A
+  `PSEUDONOM_SOURCE_DSN` that points at production is never used.
+- **You name the database.** `--confirm-database` (or
+  `PSEUDONOM_CONFIRM_DATABASE`) must match the name the server reports for
+  the connection, or nothing is touched. Two servers can hold databases with
+  the same name, so this does not replace pointing the variable at the right
+  host.
+- **Every table is accounted for.** An unlisted table would stay exactly as
+  it was, so the run stops if the database has one. List it with all columns
+  `keep`, or `truncate: true`, or set `options.on_unknown_table: keep`.
+- **One run per clone.** A small `pseudonom_state` table records the run.
+  A second run, or a run after one that failed part-way, is refused: it
+  would replace replacements and break the consistency between tables.
+  Start again from a fresh clone. (`--force` overrides this.)
+- **Everything is checked first.** The config is validated against the whole
+  database before the first row is changed, and `--dry-run` changes nothing.
+
+Limits of in-place mode:
+
+- Each rewritten table needs a **primary key** (SQLite's implicit rowid
+  counts). Tables without one can be truncated, or sanitized in copy mode.
+- **Primary key columns cannot be changed.** Rows are located by them and
+  other tables point at them. If a key is itself personal data (an email as
+  primary key), use copy mode for that table.
+- A changed column that **other tables reference by foreign key** needs
+  `ON UPDATE CASCADE`, or the database will reject the update.
+- A **unique column whose values are densely packed** (every number from
+  0000 to 9999 in use) can fail: one row's new value may equal another row's
+  not-yet-replaced value. Emails, names and similar sparse values are fine.
+- It is **not atomic across the database**. Rows are committed in batches;
+  a failure leaves the clone partly sanitized and the marker says so.
+- Old values can linger in **backups, write-ahead logs, replicas and free
+  pages**. Promote the clone by dump and restore if that matters to you.
+- Triggers on the tables fire for these updates.
 
 ## Outputs
 
@@ -206,8 +286,9 @@ the program; they are not written to disk or into the exported config.
   These keep the data realistic; combined with other kept columns they can
   narrow down who a row is about. Pseudonymized data is lower-risk, not
   anonymous: keep treating it as confidential.
-- **Not copied:** views, triggers, sequences' current values, and (outside
-  SQLite to SQLite) constraints and indexes.
+- **Not copied** in copy mode: views, triggers, sequences' current values,
+  and (outside SQLite to SQLite) constraints and indexes. In-place mode
+  keeps all of them.
 - **Memory** grows with the number of distinct names, emails and similar
   values, because uniqueness is tracked for the whole run. This has not been
   measured on very large databases yet.
