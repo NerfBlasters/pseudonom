@@ -316,6 +316,9 @@ func runInPlace(ctx context.Context, cfg *config.Config, eng *engine.Engine, opt
 		if opts.Progress != nil {
 			opts.Progress(p.tbl.Name, tr.Rows, tr.Rows)
 		}
+		if why, slow := tgt.RowByRow()[p.tbl.Name]; slow {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s was updated one row per statement, which is slow, because the server refused the multi-row form: %s", p.tbl.Name, why))
+		}
 		rep.Tables = append(rep.Tables, tr)
 	}
 	if !opts.DryRun && len(affected) > 0 {

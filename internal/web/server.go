@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/data"
+	"github.com/NerfBlasters/pseudonom/internal/detect"
 	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/pipeline"
 	"github.com/NerfBlasters/pseudonom/internal/store"
@@ -66,6 +68,30 @@ type server struct {
 	srcConn *store.Conn
 	src     store.Source
 	job     job
+	// custom holds the word lists edited or uploaded in the page, by list
+	// name. They live in memory only; the page offers them as files to keep
+	// next to the exported config.
+	custom map[string][]string
+}
+
+// lists returns a copy of the custom word lists.
+func (s *server) lists() map[string][]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string][]string, len(s.custom))
+	for k, v := range s.custom {
+		out[k] = v
+	}
+	return out
+}
+
+// engine returns a fresh engine with the session key and the current lists.
+func (s *server) engine() *engine.Engine {
+	eng, _, err := pipeline.NewEngine(s.key, s.lists())
+	if err != nil { // lists are validated when they are stored
+		return engine.New(s.key)
+	}
+	return eng
 }
 
 // Serve runs the GUI until ctx is cancelled.
@@ -78,7 +104,7 @@ func Serve(ctx context.Context, opts Options) error {
 	if _, err := rand.Read(tok); err != nil {
 		return err
 	}
-	s := &server{token: hex.EncodeToString(tok), host: ln.Addr().String(), version: opts.Version}
+	s := &server{token: hex.EncodeToString(tok), host: ln.Addr().String(), version: opts.Version, custom: map[string][]string{}}
 	if v := os.Getenv("PSEUDONOM_KEY"); len(v) >= 16 {
 		s.key, s.keyNote = []byte(v), "PSEUDONOM_KEY from your environment"
 	} else {
@@ -154,6 +180,13 @@ func (s *server) routes() http.Handler {
 	api("POST /api/import", s.importConfig)
 	api("POST /api/run", s.run)
 	api("GET /api/job", s.jobStatus)
+	api("POST /api/sample", s.sample)
+	api("GET /api/patterns", s.patterns)
+	api("POST /api/try", s.try)
+	api("GET /api/wordlists", s.wordlists)
+	api("GET /api/wordlist", s.wordlist)
+	api("PUT /api/wordlist", s.saveWordlist)
+	api("DELETE /api/wordlist", s.resetWordlist)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Only requests addressed to the loopback listener itself are
 		// served. A page that points its own hostname at 127.0.0.1 arrives
@@ -396,7 +429,7 @@ func (s *server) preview(_ http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, fmt.Errorf("unknown pattern %q", c.Pattern)
 		}
 	}
-	cols, before, after, err := pipeline.Preview(r.Context(), src, tbl, s.key, 8)
+	cols, before, after, err := pipeline.Preview(r.Context(), src, tbl, s.engine(), 8)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +459,218 @@ func (s *server) importConfig(_ http.ResponseWriter, r *http.Request) (any, erro
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	return config.Parse([]byte(body.YAML))
+	cfg, err := config.Parse([]byte(body.YAML))
+	if err != nil {
+		return nil, err
+	}
+	// The browser hands over the file's contents, not where it was, so the
+	// config's own word lists are looked for from the working directory.
+	// Those not found are reported, to be uploaded on the word lists page.
+	loaded, missing := []string{}, []string{}
+	for _, name := range data.EditableNames() {
+		if _, ok := cfg.Wordlists[name]; !ok {
+			continue
+		}
+		b, err := os.ReadFile(cfg.WordlistPath(name))
+		if err != nil {
+			s.mu.Lock()
+			_, have := s.custom[name]
+			s.mu.Unlock()
+			if !have {
+				missing = append(missing, name)
+			}
+			continue
+		}
+		words, err := data.ParseWords(string(b))
+		if err != nil {
+			return nil, fmt.Errorf("word list %s (%s): %w", name, cfg.Wordlists[name], err)
+		}
+		s.mu.Lock()
+		s.custom[name] = words
+		s.mu.Unlock()
+		loaded = append(loaded, name)
+	}
+	return map[string]any{"config": cfg, "lists_loaded": loaded, "lists_missing": missing}, nil
+}
+
+// sample applies a config to the first rows of each table and returns them
+// before and after. Nothing is written.
+func (s *server) sample(_ http.ResponseWriter, r *http.Request) (any, error) {
+	src, err := s.source()
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Config config.Config `json:"config"`
+		Rows   int           `json:"rows"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	body.Config.Version = config.Version
+	if err := body.Config.Validate(); err != nil {
+		return nil, err
+	}
+	custom := s.lists()
+	eng, notes, err := pipeline.NewEngine(s.key, custom)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	res, err := pipeline.Sample(ctx, src, &body.Config, eng, body.Rows)
+	if err != nil {
+		return nil, err
+	}
+	res.Wordlists = notes
+	return res, nil
+}
+
+// patternRef is one entry of the pattern reference.
+type patternRef struct {
+	engine.Pattern
+	After string      `json:"after"`
+	Hint  detect.Hint `json:"hint"`
+}
+
+// patterns returns the pattern reference: what each pattern is for, a worked
+// example with the session key and current word lists, when it is suggested,
+// and what it draws on.
+func (s *server) patterns(http.ResponseWriter, *http.Request) (any, error) {
+	eng := s.engine()
+	out := []patternRef{}
+	for _, p := range engine.Patterns() {
+		ref := patternRef{Pattern: p, Hint: detect.Hints[p.Name]}
+		opts := map[string]string{}
+		if p.Name == "fixed" {
+			opts["value"] = "REDACTED"
+		}
+		ref.After, _ = eng.Try(p.Name, opts, p.Example, true)
+		out = append(out, ref)
+	}
+	return map[string]any{"patterns": out, "row": "Maria Hernandez, Springfield, IL 62704"}, nil
+}
+
+// try applies one pattern to one value typed into the pattern reference.
+func (s *server) try(_ http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		Pattern string            `json:"pattern"`
+		Options map[string]string `json:"options"`
+		Value   string            `json:"value"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	if len(body.Value) > 4096 {
+		return nil, fmt.Errorf("that value is too long to try here")
+	}
+	out, err := s.engine().Try(body.Pattern, body.Options, body.Value, false)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"result": out, "null": body.Pattern == engine.Null}, nil
+}
+
+type listSummary struct {
+	data.ListInfo
+	Count int `json:"count"`
+	// Custom is true when the built-in list has been replaced in this session.
+	Custom bool `json:"custom"`
+	// UsedBy names the patterns that draw on the list.
+	UsedBy []string `json:"used_by"`
+	// ByLength counts the words of each length. A value is replaced by a
+	// word of its own length, so a length with no words falls back to
+	// made-up words.
+	ByLength map[int]int `json:"by_length,omitempty"`
+}
+
+func (s *server) listWords(name string) (words []string, custom bool) {
+	s.mu.Lock()
+	w, ok := s.custom[name]
+	s.mu.Unlock()
+	if ok {
+		return w, true
+	}
+	text, _ := data.BuiltinText(name)
+	return strings.Fields(text), false
+}
+
+func (s *server) wordlists(http.ResponseWriter, *http.Request) (any, error) {
+	out := []listSummary{}
+	for _, info := range data.ListInfos {
+		sum := listSummary{ListInfo: info, UsedBy: []string{}}
+		for _, p := range engine.Patterns() {
+			for _, l := range p.Lists {
+				if l == info.Name {
+					sum.UsedBy = append(sum.UsedBy, p.Name)
+				}
+			}
+		}
+		if info.Editable {
+			words, custom := s.listWords(info.Name)
+			sum.Count, sum.Custom = len(words), custom
+			sum.ByLength = map[int]int{}
+			for _, w := range words {
+				sum.ByLength[len(w)]++
+			}
+		} else {
+			sum.Count = len(data.USGeo().ByZip)
+		}
+		out = append(out, sum)
+	}
+	return map[string]any{"lists": out}, nil
+}
+
+func (s *server) wordlist(_ http.ResponseWriter, r *http.Request) (any, error) {
+	name := r.URL.Query().Get("name")
+	if !data.Editable(name) {
+		text, ok := data.BuiltinText(name)
+		if !ok {
+			return nil, fmt.Errorf("there is no list called %q", name)
+		}
+		return map[string]any{"name": name, "text": text, "custom": false}, nil
+	}
+	words, custom := s.listWords(name)
+	return map[string]any{"name": name, "text": strings.Join(words, "\n") + "\n", "custom": custom}, nil
+}
+
+func (s *server) saveWordlist(_ http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		Name string `json:"name"`
+		Text string `json:"text"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	if !data.Editable(body.Name) {
+		return nil, fmt.Errorf("the list %q cannot be changed", body.Name)
+	}
+	words, err := data.ParseWords(body.Text)
+	if err != nil {
+		return nil, err
+	}
+	// Saving the built-in list unchanged is not a custom list.
+	builtin, _ := data.BuiltinText(body.Name)
+	same := strings.Join(words, "\n") == strings.Join(strings.Fields(builtin), "\n")
+	s.mu.Lock()
+	if same {
+		delete(s.custom, body.Name)
+	} else {
+		s.custom[body.Name] = words
+	}
+	s.mu.Unlock()
+	return map[string]any{"count": len(words), "custom": !same}, nil
+}
+
+func (s *server) resetWordlist(_ http.ResponseWriter, r *http.Request) (any, error) {
+	name := r.URL.Query().Get("name")
+	if !data.Editable(name) {
+		return nil, fmt.Errorf("the list %q cannot be changed", name)
+	}
+	s.mu.Lock()
+	delete(s.custom, name)
+	s.mu.Unlock()
+	return map[string]bool{"ok": true}, nil
 }
 
 func (s *server) run(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -457,6 +701,7 @@ func (s *server) run(_ http.ResponseWriter, r *http.Request) (any, error) {
 	srcConn := *s.srcConn
 	s.job = job{Running: true, Total: -1}
 	s.mu.Unlock()
+	custom := s.lists()
 
 	out := body.Output
 	out.Type = body.Config.Output.Type
@@ -467,7 +712,7 @@ func (s *server) run(_ http.ResponseWriter, r *http.Request) (any, error) {
 	go func() {
 		rep, err := pipeline.Run(context.Background(), &body.Config, pipeline.Options{
 			Key: s.key, Source: &srcConn, Output: &out, DryRun: body.DryRun,
-			Target: &srcConn, ConfirmDatabase: body.Confirm,
+			Target: &srcConn, ConfirmDatabase: body.Confirm, Lists: custom,
 			Getenv: func(string) string { return "" },
 			Progress: func(table string, rows, total int64) {
 				s.mu.Lock()

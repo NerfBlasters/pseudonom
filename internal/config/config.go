@@ -11,11 +11,13 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/NerfBlasters/pseudonom/internal/data"
 	"github.com/NerfBlasters/pseudonom/internal/engine"
 )
 
@@ -55,7 +57,17 @@ type Config struct {
 	// from PSEUDONOM_TARGET_*, deliberately not from the source variables.
 	Target  Endpoint `yaml:"target,omitempty" json:"target"`
 	Options Options  `yaml:"options,omitempty" json:"options"`
-	Tables  []Table  `yaml:"tables" json:"tables"`
+	// Wordlists replaces built-in replacement lists with files of your own:
+	// list name (given, family, streets, adjectives, nouns) to the path of
+	// a text file with one word per line. A relative path is looked up from
+	// the folder the config file is in. The lists are part of the mapping:
+	// change one and the same key gives different replacements.
+	Wordlists map[string]string `yaml:"wordlists,omitempty" json:"wordlists,omitempty"`
+	Tables    []Table           `yaml:"tables" json:"tables"`
+
+	// Dir is the folder the config was loaded from; it is not part of the
+	// file.
+	Dir string `yaml:"-" json:"-"`
 }
 
 // Endpoint is where data is read from or written to.
@@ -148,7 +160,12 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Parse(b)
+	c, err := Parse(b)
+	if err != nil {
+		return nil, err
+	}
+	c.Dir = filepath.Dir(path)
+	return c, nil
 }
 
 // Parse decodes and validates a config document.
@@ -230,6 +247,14 @@ func (c *Config) validateTables() error {
 	default:
 		return fmt.Errorf("config: options.on_unknown_column %q must be fail, keep or drop", c.Options.OnUnknownColumn)
 	}
+	for name, path := range c.Wordlists {
+		if !data.Editable(name) {
+			return fmt.Errorf("config: wordlists: %q is not a list that can be replaced (choose from %s)", name, strings.Join(data.EditableNames(), ", "))
+		}
+		if strings.TrimSpace(path) == "" {
+			return fmt.Errorf("config: wordlists: %s has no file path", name)
+		}
+	}
 	if len(c.Tables) == 0 {
 		return fmt.Errorf("config: no tables")
 	}
@@ -298,6 +323,16 @@ const header = `# pseudonom configuration
 # Run it with:  pseudonom run -c pseudonom.yaml
 
 `
+
+// WordlistPath resolves the file of a custom word list against the folder
+// the config was loaded from.
+func (c *Config) WordlistPath(name string) string {
+	p := c.Wordlists[name]
+	if filepath.IsAbs(p) || c.Dir == "" {
+		return p
+	}
+	return filepath.Join(c.Dir, p)
+}
 
 // Marshal renders the config as commented YAML.
 func (c *Config) Marshal() ([]byte, error) {

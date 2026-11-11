@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/NerfBlasters/pseudonom/internal/engine"
 )
 
 func start(t *testing.T) (base, token string) {
@@ -131,7 +133,7 @@ func TestConfigureExportRun(t *testing.T) {
 		t.Fatalf("export: %d %v", code, res)
 	}
 	code, back := call(t, "POST", base+"/api/import", token, map[string]string{"yaml": res["yaml"].(string)}, nil)
-	if code != 200 || len(back["tables"].([]any)) != 1 {
+	if code != 200 || len(back["config"].(map[string]any)["tables"].([]any)) != 1 {
 		t.Fatalf("import of the exported config: %d %v", code, back)
 	}
 
@@ -334,5 +336,168 @@ func TestBrowse(t *testing.T) {
 	code, res = call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": "~/data"}, nil)
 	if code == 200 || !strings.Contains(fmt.Sprint(res["error"]), "is a folder") {
 		t.Errorf("connect to a folder: %d %v", code, res)
+	}
+}
+
+func TestSampleRun(t *testing.T) {
+	base, token := start(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "people.csv")
+	body := "id,first,email\n1,Alice,alice@corp.example\n2,Bob,\n3,Carol,carol@corp.example\n"
+	os.WriteFile(src, []byte(body), 0o600)
+	cfg := map[string]any{"version": 1, "source": map[string]string{"type": "csv", "path": src},
+		"output": map[string]string{"type": "csv", "path": filepath.Join(dir, "out.csv")},
+		"tables": []any{map[string]any{"name": "people", "columns": []any{
+			map[string]string{"name": "id", "pattern": "keep"},
+			map[string]string{"name": "first", "pattern": "given_name"},
+			map[string]string{"name": "email", "pattern": "email"}}}}}
+	if code, _ := call(t, "POST", base+"/api/sample", token, map[string]any{"config": cfg, "rows": 2}, nil); code != 400 {
+		t.Errorf("sample before connecting: %d", code)
+	}
+	if code, res := call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": src}, nil); code != 200 {
+		t.Fatalf("connect: %d %v", code, res)
+	}
+	code, res := call(t, "POST", base+"/api/sample", token, map[string]any{"config": cfg, "rows": 2}, nil)
+	if code != 200 {
+		t.Fatalf("sample: %d %v", code, res)
+	}
+	tbl := res["tables"].([]any)[0].(map[string]any)
+	before, after := tbl["before"].([]any), tbl["after"].([]any)
+	if len(before) != 2 || len(after) != 2 {
+		t.Fatalf("asked for 2 rows, got %d and %d", len(before), len(after))
+	}
+	b0, a0 := before[0].([]any), after[0].([]any)
+	if b0[1] != "Alice" || a0[0] != "1" || a0[1] == "Alice" || len(a0[1].(string)) != 5 || strings.Contains(a0[2].(string), "alice") {
+		t.Errorf("row: %v -> %v", b0, a0)
+	}
+	if p := tbl["patterns"].([]any); p[0] != "keep" || p[1] != "given_name" {
+		t.Errorf("patterns: %v", p)
+	}
+	// Nothing was written and the source is untouched.
+	if _, err := os.Stat(filepath.Join(dir, "out.csv")); err == nil {
+		t.Error("a sample run wrote the output file")
+	}
+	if b, _ := os.ReadFile(src); string(b) != body {
+		t.Error("a sample run changed the source")
+	}
+	// The sample agrees with the per-table preview.
+	_, prev := call(t, "POST", base+"/api/preview", token, cfg["tables"].([]any)[0], nil)
+	if got := prev["after"].([]any)[0].([]any)[1]; got != a0[1] {
+		t.Errorf("preview says %v, sample says %v", got, a0[1])
+	}
+}
+
+func TestPatternReference(t *testing.T) {
+	base, token := start(t)
+	code, res := call(t, "GET", base+"/api/patterns", token, nil, nil)
+	if code != 200 {
+		t.Fatalf("patterns: %d %v", code, res)
+	}
+	seen := map[string]map[string]any{}
+	for _, p := range res["patterns"].([]any) {
+		m := p.(map[string]any)
+		seen[m["name"].(string)] = m
+		if m["example"] == "" || m["example"] == nil {
+			t.Errorf("%s has no example", m["name"])
+		}
+	}
+	if len(seen) != len(engine.Patterns()) {
+		t.Errorf("%d patterns in the reference, %d exist", len(seen), len(engine.Patterns()))
+	}
+	email := seen["email"]
+	if email["after"] == email["example"] || !strings.Contains(email["after"].(string), "@") || email["value_only"] != true {
+		t.Errorf("email reference: %v", email)
+	}
+	if names := email["hint"].(map[string]any)["names"].([]any); len(names) == 0 {
+		t.Error("email has no suggested column names")
+	}
+	if seen["city"]["value_only"] != false || seen["given_name"]["lists"].([]any)[0] != "given" {
+		t.Errorf("city / given_name reference: %v %v", seen["city"], seen["given_name"])
+	}
+
+	code, res = call(t, "POST", base+"/api/try", token, map[string]any{"pattern": "phone", "value": "(312) 555-0142"}, nil)
+	if code != 200 || res["result"] == "(312) 555-0142" || !strings.HasPrefix(res["result"].(string), "(312) ") {
+		t.Errorf("try phone: %d %v", code, res)
+	}
+	if code, _ = call(t, "POST", base+"/api/try", token, map[string]any{"pattern": "nope", "value": "x"}, nil); code != 400 {
+		t.Errorf("try with an unknown pattern: %d", code)
+	}
+}
+
+func TestWordlists(t *testing.T) {
+	base, token := start(t)
+	try := func() string {
+		_, res := call(t, "POST", base+"/api/try", token, map[string]any{"pattern": "given_name", "value": "Alice"}, nil)
+		return res["result"].(string)
+	}
+	builtin := try()
+
+	code, res := call(t, "GET", base+"/api/wordlists", token, nil, nil)
+	if code != 200 || len(res["lists"].([]any)) != 6 {
+		t.Fatalf("wordlists: %d %v", code, res["_raw"])
+	}
+	given := res["lists"].([]any)[0].(map[string]any)
+	if given["name"] != "given" || given["custom"] != false || given["count"].(float64) < 1000 || len(given["used_by"].([]any)) < 3 {
+		t.Errorf("given: %v", given)
+	}
+	code, res = call(t, "GET", base+"/api/wordlist?name=given", token, nil, nil)
+	if code != 200 || !strings.HasPrefix(res["text"].(string), "james\n") {
+		t.Fatalf("given text: %d", code)
+	}
+	original := res["text"].(string)
+
+	// Saving the built-in text back is not a change.
+	if _, res = call(t, "PUT", base+"/api/wordlist", token, map[string]string{"name": "given", "text": original}, nil); res["custom"] != false {
+		t.Errorf("unchanged list reported as custom: %v", res)
+	}
+	for _, bad := range []map[string]string{{"name": "given", "text": "ok\nnot ok!\n"}, {"name": "given", "text": "\n"},
+		{"name": "places", "text": "x"}, {"name": "nope", "text": "x"}} {
+		if code, _ := call(t, "PUT", base+"/api/wordlist", token, bad, nil); code != 400 {
+			t.Errorf("saving %v: %d", bad, code)
+		}
+	}
+	if try() != builtin {
+		t.Error("a rejected list changed the replacements")
+	}
+
+	code, res = call(t, "PUT", base+"/api/wordlist", token, map[string]string{"name": "given", "text": "Zzaaa\nzzbbb\n# note\nzzccc\n"}, nil)
+	if code != 200 || res["custom"] != true || res["count"] != float64(3) {
+		t.Fatalf("save: %d %v", code, res)
+	}
+	if got := try(); !strings.HasPrefix(got, "Zz") {
+		t.Errorf("after saving a list, Alice became %q", got)
+	}
+	_, res = call(t, "GET", base+"/api/wordlist?name=given", token, nil, nil)
+	if res["text"] != "zzaaa\nzzbbb\nzzccc\n" || res["custom"] != true {
+		t.Errorf("stored list: %v", res)
+	}
+	// An exported config names the list but does not contain it.
+	cfg := map[string]any{"version": 1, "source": map[string]string{"type": "csv", "path": "in.csv"}, "output": map[string]string{"type": "csv", "path": "out.csv"},
+		"wordlists": map[string]string{"given": "wordlists/given.txt"},
+		"tables":    []any{map[string]any{"name": "t", "columns": []any{map[string]string{"name": "a", "pattern": "given_name"}}}}}
+	_, res = call(t, "POST", base+"/api/export", token, cfg, nil)
+	yaml, _ := res["yaml"].(string)
+	if !strings.Contains(yaml, "given: wordlists/given.txt") || strings.Contains(yaml, "zzaaa") {
+		t.Errorf("exported config:\n%s", yaml)
+	}
+	// Loading it back: the file is not on disk, but the list is in the session.
+	_, res = call(t, "POST", base+"/api/import", token, map[string]string{"yaml": yaml}, nil)
+	if len(res["lists_missing"].([]any)) != 0 {
+		t.Errorf("list held in the session reported missing: %v", res["lists_missing"])
+	}
+
+	if code, _ = call(t, "DELETE", base+"/api/wordlist?name=given", token, nil, nil); code != 200 {
+		t.Errorf("reset: %d", code)
+	}
+	if try() != builtin {
+		t.Error("resetting the list did not bring back the built-in replacements")
+	}
+	_, res = call(t, "POST", base+"/api/import", token, map[string]string{"yaml": yaml}, nil)
+	if m := res["lists_missing"].([]any); len(m) != 1 || m[0] != "given" {
+		t.Errorf("a list with no file and no session copy should be reported: %v", res["lists_missing"])
+	}
+	_, res = call(t, "GET", base+"/api/wordlist?name=places", token, nil, nil)
+	if !strings.Contains(res["text"].(string), "\tIL\n") {
+		t.Error("places table is not readable")
 	}
 }

@@ -237,9 +237,12 @@ type SQLSink struct {
 	cols    []Column
 	indexes []string
 	perStmt int
-	buf     []any
-	rows    int
-	pending int
+	// jsonDecls, on SQL Server, holds each column's declared type when rows
+	// can be sent as one JSON parameter; see mssql_json.go.
+	jsonDecls []string
+	buf       []any
+	rows      int
+	pending   int
 }
 
 // OpenSQLSink opens a database for writing.
@@ -322,12 +325,21 @@ func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []
 		// harmlessly on tables that have none.
 		s.conn.ExecContext(ctx, "SET IDENTITY_INSERT "+name+" ON")
 	}
-	s.perStmt = s.d.maxParams / len(cols)
-	if s.perStmt > 500 {
-		s.perStmt = 500
-	}
-	if s.perStmt < 1 {
-		s.perStmt = 1
+	s.perStmt = s.paramRows()
+	s.jsonDecls = nil
+	if s.d.kind == config.MSSQL {
+		if byName, err := mssqlDecls(ctx, s.conn, name); err == nil {
+			decls := make([]string, len(cols))
+			ok := true
+			for i, c := range cols {
+				if decls[i] = wideDecl(byName[c.Name]); decls[i] == "" {
+					ok = false
+				}
+			}
+			if ok {
+				s.jsonDecls, s.perStmt = decls, 1000
+			}
+		}
 	}
 	s.buf = s.buf[:0]
 	s.pending = 0
@@ -339,11 +351,63 @@ func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []
 	return nil
 }
 
+// paramRows is how many rows fit in one parameterized INSERT.
+func (s *SQLSink) paramRows() int {
+	n := s.d.maxParams / len(s.cols)
+	if n > 500 {
+		n = 500
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
 func (s *SQLSink) flush() error {
-	n := len(s.buf) / len(s.cols)
-	if n == 0 {
+	if len(s.buf) == 0 {
 		return nil
 	}
+	if s.jsonDecls != nil {
+		if s.insertJSON() == nil {
+			s.buf = s.buf[:0]
+			return nil
+		}
+		// Not for this table after all: carry on with parameters. A failed
+		// statement leaves the transaction usable on SQL Server.
+		s.jsonDecls = nil
+		s.perStmt = s.paramRows()
+	}
+	all := s.buf
+	step := s.paramRows() * len(s.cols)
+	for len(all) > 0 {
+		s.buf = all[:min(step, len(all))]
+		all = all[len(s.buf):]
+		if err := s.insertParams(); err != nil {
+			return err
+		}
+	}
+	s.buf = s.buf[:0]
+	return nil
+}
+
+// insertJSON writes the buffered rows as one JSON parameter.
+func (s *SQLSink) insertJSON() error {
+	doc, err := jsonRows(s.buf, len(s.cols), s.jsonDecls)
+	if err != nil {
+		return err
+	}
+	names, aliases := make([]string, len(s.cols)), make([]string, len(s.cols))
+	for i, c := range s.cols {
+		names[i], aliases[i] = s.d.quote(c.Name), fmt.Sprintf("c%d", i)
+	}
+	_, err = s.tx.ExecContext(s.ctx, "INSERT INTO "+s.d.table(s.table)+" ("+strings.Join(names, ", ")+") SELECT "+
+		strings.Join(aliases, ", ")+" FROM "+openJSON(aliases, s.jsonDecls), doc)
+	return err
+}
+
+// insertParams writes the buffered rows as one parameterized statement.
+func (s *SQLSink) insertParams() error {
+	n := len(s.buf) / len(s.cols)
 	var b strings.Builder
 	b.WriteString("INSERT INTO " + s.d.table(s.table) + " (")
 	for i, c := range s.cols {
@@ -371,7 +435,6 @@ func (s *SQLSink) flush() error {
 	if _, err := s.tx.ExecContext(s.ctx, b.String(), s.buf...); err != nil {
 		return fmt.Errorf("writing to %s: %w", s.table, s.c.redact(err))
 	}
-	s.buf = s.buf[:0]
 	return nil
 }
 

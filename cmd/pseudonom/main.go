@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/data"
 	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/pipeline"
 	"github.com/NerfBlasters/pseudonom/internal/store"
@@ -29,6 +30,7 @@ Usage:
   pseudonom run       apply a config file; for scripts and CI pipelines
   pseudonom scan      inspect a source and print a suggested config
   pseudonom patterns  list the replacement patterns
+  pseudonom wordlists list the word lists, or print one: pseudonom wordlists given
   pseudonom keygen    print a new random secret key
   pseudonom version
 
@@ -61,6 +63,8 @@ func main() {
 		err = cmdScan(ctx, os.Args[2:])
 	case "patterns":
 		cmdPatterns()
+	case "wordlists":
+		err = cmdWordlists(os.Args[2:])
 	case "keygen":
 		b := make([]byte, 32)
 		rand.Read(b)
@@ -77,6 +81,39 @@ func main() {
 		fmt.Fprintln(os.Stderr, "pseudonom:", err)
 		os.Exit(1)
 	}
+}
+
+// cmdWordlists lists the built-in word lists, or prints one so that it can
+// be edited and named in a config's "wordlists" section.
+func cmdWordlists(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		for _, l := range data.ListInfos {
+			text, _ := data.BuiltinText(l.Name)
+			kind := "replaceable"
+			if !l.Editable {
+				kind = "read-only"
+			}
+			fmt.Fprintf(w, "%s\t%d entries\t%s\t%s\n", l.Name, strings.Count(text, "\n")-btoi(!l.Editable), kind, l.Label)
+		}
+		w.Flush()
+		fmt.Println("\nPrint one with: pseudonom wordlists <name> > wordlists/<name>.txt")
+		fmt.Println("Use your own in a config with:\n\n  wordlists:\n    given: wordlists/given.txt")
+		return nil
+	}
+	text, ok := data.BuiltinText(args[0])
+	if !ok {
+		return fmt.Errorf("there is no word list called %q", args[0])
+	}
+	fmt.Print(text)
+	return nil
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func cmdUI(ctx context.Context, args []string) error {
@@ -186,6 +223,9 @@ func printReport(rep *pipeline.Report) {
 	w.Flush()
 	if len(rep.SkippedTables) > 0 && !rep.InPlace {
 		fmt.Fprintf(os.Stderr, "\nnot in the config, so not copied: %s\n", strings.Join(rep.SkippedTables, ", "))
+	}
+	for _, l := range rep.Wordlists {
+		fmt.Fprintln(os.Stderr, "word list", l)
 	}
 	for _, warn := range rep.Warnings {
 		fmt.Fprintln(os.Stderr, "warning:", warn)

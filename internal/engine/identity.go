@@ -61,7 +61,31 @@ func set(words ...string) map[string]bool {
 
 // nameToken maps one name word within a namespace, keeping its length, case
 // style and any accented letters.
+// nameToken replaces one word of a name. Names repeat a great deal, so the
+// answers for the most recently seen spellings are kept: the result is the
+// same either way, it is only not worked out again.
 func (e *Engine) nameToken(ns string, pool *data.Pool, tok string) string {
+	key := ns + "\x00" + tok
+	e.mu.Lock()
+	out, ok := e.names[key]
+	e.mu.Unlock()
+	if ok {
+		return out
+	}
+	out = e.nameTokenSlow(ns, pool, tok)
+	e.mu.Lock()
+	if e.names == nil || len(e.names) >= maxNameCache {
+		e.names = map[string]string{}
+	}
+	e.names[key] = out
+	e.mu.Unlock()
+	return out
+}
+
+// maxNameCache bounds the name cache; when full it is simply started again.
+const maxNameCache = 200000
+
+func (e *Engine) nameTokenSlow(ns string, pool *data.Pool, tok string) string {
 	cf := fold(tok)
 	n := utf8.RuneCountInString(tok)
 	if n == 1 {
@@ -82,11 +106,28 @@ func (e *Engine) nameToken(ns string, pool *data.Pool, tok string) string {
 		}
 		return w
 	})
-	out := styleLike(tok, alias)
-	if !isASCII(tok) {
-		out = carryAccents(e.rng(ns+":accent", cf, 0), tok, out)
+	if isASCII(tok) {
+		return styleLike(tok, alias)
 	}
-	return out
+	// The spelling with accents is claimed in its own right. Two names
+	// whose plain replacements differ only where an accent lands would
+	// otherwise come out alike, and a replacement that differs from the
+	// original only there would turn back into the original. The first
+	// choice is the plain replacement re-accented, so that Maria and María
+	// still correspond; after that, other words are tried.
+	lc := strings.ToLower(tok)
+	out := e.mapInjective(ns+":accent", lc, func(r *rand.Rand, attempt int) string {
+		w := alias
+		if attempt > 0 {
+			w = poolWord(r, pool, n, attempt)
+		}
+		return carryAccents(lc, w)
+	})
+	if strings.EqualFold(out, tok) {
+		// Every letter is accented, so nothing else can be made of them.
+		return styleLike(tok, alias)
+	}
+	return styleLike(tok, out)
 }
 
 // nameWords maps every word of a name in one namespace, keeping separators
@@ -117,12 +158,12 @@ func isElidedPrefix(toks []token, i int) bool {
 	return sep == "'" || sep == "’" || sep == "`"
 }
 
-func (e *Engine) givenName(v string) string  { return e.nameWords(nsGiven, data.Given, v) }
-func (e *Engine) familyName(v string) string { return e.nameWords(nsFamily, data.Family, v) }
+func (e *Engine) givenName(v string) string  { return e.nameWords(nsGiven, e.lists.Given, v) }
+func (e *Engine) familyName(v string) string { return e.nameWords(nsFamily, e.lists.Family, v) }
 
 // splitFullName assigns each token of a full name to the given or family
 // namespace. It returns one role byte per token: 'g', 'f', or 'k' (keep).
-func splitFullName(toks []token) []byte {
+func (e *Engine) splitFullName(toks []token) []byte {
 	roles := make([]byte, len(toks))
 	var words []int
 	for i, t := range toks {
@@ -164,7 +205,7 @@ func splitFullName(toks []token) []byte {
 	if len(words) == 1 {
 		w := words[0]
 		lc := strings.ToLower(toks[w].text)
-		if !data.Given.Has(lc) && data.Family.Has(lc) {
+		if !e.lists.Given.Has(lc) && e.lists.Family.Has(lc) {
 			roles[w] = 'f'
 		} else {
 			roles[w] = 'g'
@@ -202,14 +243,14 @@ func markParticles(toks []token, roles []byte) []byte {
 
 func (e *Engine) fullName(v string) string {
 	toks := tokenize(v)
-	roles := splitFullName(toks)
+	roles := e.splitFullName(toks)
 	var b strings.Builder
 	for i, t := range toks {
 		switch roles[i] {
 		case 'g':
-			b.WriteString(e.nameToken(nsGiven, data.Given, t.text))
+			b.WriteString(e.nameToken(nsGiven, e.lists.Given, t.text))
 		case 'f':
-			b.WriteString(e.nameToken(nsFamily, data.Family, t.text))
+			b.WriteString(e.nameToken(nsFamily, e.lists.Family, t.text))
 		default:
 			b.WriteString(t.text)
 		}
@@ -231,7 +272,7 @@ func (e *Engine) rowPerson(c *Ctx) person {
 	if !okG || !okF {
 		if full, ok := c.role(RoleFull); ok {
 			toks := tokenize(full)
-			roles := splitFullName(toks)
+			roles := e.splitFullName(toks)
 			var fam strings.Builder
 			for i, t := range toks {
 				if roles[i] == 'g' && !okG && g == "" {
@@ -380,12 +421,12 @@ func (e *Engine) handleWord(word string, p person, keep map[string]bool, preferF
 		return e.mapInjective(nsHandle+":script", word, func(r *rand.Rand, _ int) string {
 			return scrambleString(r, word)
 		})
-	case preferFamily && data.Family.Has(lc):
-		return e.nameToken(nsFamily, data.Family, word)
-	case data.Given.Has(lc):
-		return e.nameToken(nsGiven, data.Given, word)
-	case data.Family.Has(lc):
-		return e.nameToken(nsFamily, data.Family, word)
+	case preferFamily && e.lists.Family.Has(lc):
+		return e.nameToken(nsFamily, e.lists.Family, word)
+	case e.lists.Given.Has(lc):
+		return e.nameToken(nsGiven, e.lists.Given, word)
+	case e.lists.Family.Has(lc):
+		return e.nameToken(nsFamily, e.lists.Family, word)
 	}
 	return styleLike(word, e.mapInjective(nsHandle, lc, func(r *rand.Rand, _ int) string {
 		return synthWord(r, n)
@@ -447,8 +488,13 @@ func (e *Engine) unique(ns, input, natural string, vary func(r *rand.Rand, attem
 // that have name columns before it writes anything, which makes the result
 // independent of table order.
 func (e *Engine) recall(ns, v string) (string, bool) {
+	lc := strings.ToLower(v)
 	e.mu.Lock()
-	out, ok := e.memo[ns][digest(strings.ToLower(v))]
+	var out string
+	var ok bool
+	if m := e.memo[ns]; m != nil {
+		out, ok = m.get(e.digest(lc), e.check(lc))
+	}
 	e.mu.Unlock()
 	if !ok {
 		return "", false
@@ -463,18 +509,16 @@ func (e *Engine) recall(ns, v string) (string, bool) {
 }
 
 func (e *Engine) remember(ns, v, out string) {
+	lc := strings.ToLower(v)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.memo == nil {
-		e.memo = map[string]map[claim]string{}
+		e.memo = map[string]*memoTable{}
 	}
 	if e.memo[ns] == nil {
-		e.memo[ns] = map[claim]string{}
+		e.memo[ns] = &memoTable{at: map[uint64]uint64{}}
 	}
-	k := digest(strings.ToLower(v))
-	if _, dup := e.memo[ns][k]; !dup {
-		e.memo[ns][k] = out
-	}
+	e.memo[ns].put(e.digest(lc), e.check(lc), out)
 }
 
 func (e *Engine) username(c *Ctx, v string) string {
@@ -566,7 +610,7 @@ func (e *Engine) domainStem(label string) string {
 				continue
 			}
 			alias := e.mapInjective(nsDomain, lc, func(r *rand.Rand, attempt int) string {
-				return poolWord(r, data.Compounds, n, attempt)
+				return poolWord(r, e.lists.Compounds, n, attempt)
 			})
 			b.WriteString(styleLike(t.text, alias))
 		case 'D':
@@ -697,13 +741,13 @@ func (e *Engine) company(v string) string {
 				b.WriteString(t.text)
 			case n == 1:
 				b.WriteString(e.scramble("company:initial", t.text))
-			case !isASCII(t.text):
+			case !foldsToASCII(t.text):
 				b.WriteString(e.scramble("company:script", t.text))
 			default:
-				alias := e.mapInjective("company", lc, func(r *rand.Rand, attempt int) string {
-					return poolWord(r, data.Compounds, n, attempt)
+				alias := e.mapInjective("company", fold(t.text), func(r *rand.Rand, attempt int) string {
+					return poolWord(r, e.lists.Compounds, n, attempt)
 				})
-				b.WriteString(styleLike(t.text, alias))
+				b.WriteString(styled(t.text, alias))
 			}
 		case 'D':
 			b.WriteString(e.number(t.text))

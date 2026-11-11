@@ -56,6 +56,7 @@ button.link { background: none; border: 0; color: var(--accent); font: inherit; 
 .tables .t.on { background: var(--soft); }
 .tables .t span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tables .t small { color: var(--muted); }
+.tables .t span.tag { flex: none; margin: 0; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -89,6 +90,26 @@ progress { width: 100%; height: 8px; }
 .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
 .bar .grow { flex: 1; }
 code { background: var(--code); padding: 1px 5px; border-radius: 4px; font: 12px ui-monospace, monospace; }
+nav .sep { flex: 1; }
+.sample th small { display: block; font-weight: 400; color: var(--accent); }
+.sample td { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.sample td.kept { color: var(--muted); }
+.sample td .was { color: var(--muted); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 50%, transparent); overflow: hidden; text-overflow: ellipsis; }
+.sample td .now { color: var(--ok); overflow: hidden; text-overflow: ellipsis; }
+.sample td.unchanged { background: var(--warn-bg); color: var(--warn); }
+.sample td i { color: var(--muted); }
+.ref td { font-size: 13px; }
+.ref td.ex { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 300px; overflow-wrap: anywhere; }
+.ref td.ex .now { color: var(--ok); }
+.ref tr.cat td { background: var(--code); font-weight: 600; font-size: 12px; color: var(--muted); padding: 4px 10px; }
+.ref code { margin: 0 3px 3px 0; display: inline-block; }
+.tag.good { background: var(--ok-bg); color: var(--ok); margin-left: 0; }
+.tag.own { background: var(--warn-bg); color: var(--warn); }
+.hist { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 8px; align-items: center; font-size: 12px; color: var(--muted); max-width: 420px; margin-bottom: 14px; }
+.hist .b { height: 8px; border-radius: 4px; background: var(--accent); min-width: 1px; }
+textarea.words { min-height: 420px; background: var(--panel); }
+textarea.words[readonly] { background: var(--code); }
+.result { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 7px 9px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); min-height: 34px; overflow-wrap: anywhere; }
 .hide { display: none !important; }
 </style>
 </head>
@@ -149,6 +170,9 @@ const state = {
   out: { type: "csv", path: "", if_exists: "fail", host: "", port: "", user: "", password: "", database: "", params: "" },
   fks: [], notice: "",
   unknown: "fail", unknownTable: "fail", confirm: "", database: "", yaml: "", job: null, imported: null, expanded: {},
+  sample: null, sampleRows: 10, sampleBusy: false, sampleCompare: true,
+  ref: null, tryIt: { pattern: "full_name", value: "" },
+  lists: [], wl: { current: "given", text: "", saved: "", notice: "", error: "", busy: false },
 };
 
 function patternInfo(name) { return state.meta.patterns.find((p) => p.name === name); }
@@ -245,7 +269,7 @@ async function connect() {
     if (res.path) state.src.path = res.path;
     state.browse = null; state.browseError = "";
     state.connected = true; state.srcKind = res.kind; state.database = res.database || ""; state.confirm = "";
-    state.fks = res.foreign_keys || []; state.notice = "";
+    state.fks = res.foreign_keys || []; state.notice = ""; state.sample = null;
     if (state.out.type === "in_place" && !state.database) state.out.type = "sqlite"; state.tableNames = res.tables; state.tables = {}; state.job = null;
     const json = res.kind === "json";
     if (json) state.out.type = (res.suggested_output || "").endsWith(".jsonl") ? "jsonl" : "json";
@@ -508,6 +532,7 @@ function buildConfig() {
     if (state.unknown === "keep") c.options.on_unknown_column = "keep";
     if (state.unknownTable !== "fail") c.options.on_unknown_table = state.unknownTable;
     c.tables.sort((a, b) => state.tableNames.indexOf(a.name) - state.tableNames.indexOf(b.name));
+    addLists(c);
     return c;
   }
   const cfg = {
@@ -522,7 +547,16 @@ function buildConfig() {
   if (o.if_exists !== "fail") cfg.output.if_exists = o.if_exists;
   if (state.unknown !== "fail") cfg.options.on_unknown_column = state.unknown;
   cfg.tables.sort((a, b) => state.tableNames.indexOf(a.name) - state.tableNames.indexOf(b.name));
+  addLists(cfg);
   return cfg;
+}
+
+// Word lists changed in this session are named in the config as files in a
+// "wordlists" folder next to it; the page offers each one for download.
+const ownLists = () => state.lists.filter((l) => l.custom);
+function addLists(cfg) {
+  const own = ownLists();
+  if (own.length) cfg.wordlists = Object.fromEntries(own.map((l) => [l.name, "wordlists/" + l.name + ".txt"]));
 }
 
 async function buildYAML() {
@@ -531,10 +565,7 @@ async function buildYAML() {
   render();
 }
 
-function download() {
-  const a = h("a", { href: URL.createObjectURL(new Blob([state.yaml], { type: "text/yaml" })), download: "pseudonom.yaml" });
-  document.body.append(a); a.click(); a.remove();
-}
+function download() { save("pseudonom.yaml", state.yaml, "text/yaml"); }
 
 async function run(dry) {
   state.error = "";
@@ -552,6 +583,79 @@ async function poll() {
   try { state.job = await api("GET", "/api/job"); } catch (e) { state.error = e.message; return render(); }
   render();
   if (state.job.running) setTimeout(poll, 400);
+}
+
+function save(name, text, type = "text/plain") {
+  const a = h("a", { href: URL.createObjectURL(new Blob([text], { type })), download: name });
+  document.body.append(a); a.click(); a.remove();
+}
+
+async function downloadList(name) {
+  try { save(name + ".txt", (await api("GET", "/api/wordlist?name=" + encodeURIComponent(name))).text); }
+  catch (e) { state.error = e.message; render(); }
+}
+
+// ---------- sample run --------------------------------------------------------
+
+async function sampleRun() {
+  state.sampleBusy = true; state.error = ""; render();
+  try { state.sample = await api("POST", "/api/sample", { config: buildConfig(), rows: state.sampleRows }); }
+  catch (e) { state.sample = null; state.error = e.message; }
+  state.sampleBusy = false; render();
+}
+
+function csvOf(t) {
+  const q = (v) => v == null ? "" : /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  // Columns the run would leave out are left out here too.
+  const keep = t.columns.map((_, i) => t.patterns[i] !== "drop");
+  return [t.columns, ...t.after].map((r) => r.filter((_, i) => keep[i]).map(q).join(",")).join("\n") + "\n";
+}
+
+function viewSample() {
+  const s = state.sample;
+  if (!s) return null;
+  const nul = () => h("i", {}, "NULL");
+  return h("div", { class: "panel", id: "sample_panel" },
+    h("div", { class: "bar" },
+      h("div", { class: "grow" }, h("h2", {}, "Sample run — nothing was written"),
+        h("span", { class: "muted" }, "The first " + s.rows + " rows of each table, exactly as a run would replace them, using " + state.meta.key + ".")),
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "sample_compare", checked: state.sampleCompare,
+        onchange: (e) => { state.sampleCompare = e.target.checked; render(); } }), "Show original values")),
+    (s.warnings || []).map((w) => h("p", { class: "note warn" }, w)),
+    (s.wordlists || []).length ? h("p", { class: "muted" }, "Word lists: " + s.wordlists.join("; ") + ".") : null,
+    s.tables.map((t) => {
+      if (t.truncated) return h("div", {}, h("h2", {}, t.name), h("p", { class: "muted" }, "A run empties this table."));
+      const stat = Object.fromEntries((t.stats || []).map((c) => [c.name, c]));
+      const replaced = t.patterns.filter((p) => p !== "keep" && p !== "drop").length;
+      return h("div", { style: "margin-top:18px" },
+        h("div", { class: "bar" },
+          h("div", { class: "grow" }, h("b", {}, t.name), " ",
+            h("span", { class: "muted" }, t.before.length + (t.total >= 0 ? " of " + t.total.toLocaleString() : "") + " rows · " + replaced + " of " + t.columns.length + " columns replaced")),
+          h("button", { class: "btn", onclick: () => save(t.name.replace(/[^\w.-]+/g, "_") + ".sample.csv", csvOf(t), "text/csv"),
+            title: "Save these sanitized rows as a CSV file" }, "Download sample (CSV)")),
+        t.unlisted && t.unlisted.length ? h("p", { class: "note warn" }, "Not in the config, and copied unchanged because new columns are set to be kept: " + t.unlisted.join(", ") + ".") : null,
+        t.dropped && t.dropped.length ? h("p", { class: "note" }, "Not in the config, so left out of the output: " + t.dropped.join(", ") + ".") : null,
+        h("div", { class: "scroll" }, h("table", { class: "sample" },
+          h("thead", {}, h("tr", {}, t.columns.map((c, i) => {
+            const st = stat[c], p = t.patterns[i];
+            if (p === "drop") return h("th", { title: "Not in the config: left out of the output" }, c, h("small", {}, "left out"));
+            return h("th", { title: p === "keep" ? "Kept unchanged" : patternInfo(p).label + (st ? ": " + st.changed + " replaced, " + st.unchanged + " unchanged, " + st.empty + " empty" : "") },
+              c, p === "keep" ? null : h("small", {}, patternInfo(p).label));
+          }))),
+          h("tbody", {}, t.before.map((row, r) => h("tr", {}, row.map((b, i) => {
+            const a = t.after[r][i], p = t.patterns[i];
+            if (p === "drop") return h("td", { class: "kept", title: "Left out of the output" }, state.sampleCompare ? h("div", { class: "was" }, b == null ? nul() : b) : "—");
+            if (p === "keep") return h("td", { class: "kept", title: b }, b == null ? nul() : b);
+            if (a === b) return h("td", { class: b == null || b.trim() === "" || p === "state" ? "kept" : "unchanged",
+              title: b == null || b.trim() === "" ? "Empty, so there was nothing to replace" : p === "state" ? "Kept on purpose" : "This value came out unchanged" }, b == null ? nul() : b);
+            return h("td", { title: (b == null ? "NULL" : b) + "  →  " + (a == null ? "NULL" : a) },
+              state.sampleCompare ? h("div", { class: "was" }, b == null ? nul() : b) : null,
+              h("div", { class: "now" }, a == null ? nul() : a));
+          })))))),
+        !t.before.length ? h("p", { class: "muted" }, "This table has no rows.") : null);
+    }),
+    h("p", { class: "muted", style: "margin:14px 0 0" },
+      "A sample reads less than a run, with one consequence: an email, username or hostname in a table that has no name columns is matched to the people in the sampled rows only. In a full run every table's names are read first."));
 }
 
 function viewOutput() {
@@ -616,7 +720,12 @@ function viewOutput() {
       h("div", { class: "bar" },
         h("button", { class: "btn primary", id: "run_now", disabled: !included.length || (job && job.running) || (inPlace && state.confirm !== state.database), onclick: () => run(false) }, inPlace ? "Sanitize in place" : "Run now"),
         h("button", { class: "btn", disabled: !included.length || (job && job.running), onclick: () => run(true), title: "Read and transform everything, write nothing" }, "Dry run"),
-        h("span", { class: "muted" }, "or export the config and run it in a pipeline ↓"))),
+        h("span", { class: "muted grow" }, "or export the config and run it in a pipeline ↓"),
+        h("select", { id: "sample_rows", style: "width:auto", "aria-label": "Rows per table in a sample run", onchange: (e) => { state.sampleRows = +e.target.value; } },
+          [10, 25, 100, 500].map((n) => h("option", { value: n, selected: n === state.sampleRows }, n + " rows"))),
+        h("button", { class: "btn", id: "sample_run", disabled: !included.length || state.sampleBusy, onclick: sampleRun,
+          title: "Run the first rows of each table through the config and show them here. Reads only; writes nothing." }, state.sampleBusy ? "Sampling…" : "Sample run"))),
+    viewSample(),
     job ? h("div", { class: "panel" },
       h("h2", {}, job.running ? "Running…" : job.error ? "Run failed" : report && report.dry_run ? "Dry run complete — nothing was written" : "Done"),
       job.running ? [h("p", { class: "muted" }, (job.table || "starting") + ": " + job.rows.toLocaleString() + (job.total > 0 ? " / " + job.total.toLocaleString() : "") + " rows"),
@@ -641,20 +750,181 @@ function viewOutput() {
             (inPlace ? " (PSEUDONOM_TARGET_DSN) and names the database with --confirm-database." : "."))),
         h("button", { class: "btn", disabled: !state.yaml, onclick: () => navigator.clipboard.writeText(state.yaml) }, "Copy"),
         h("button", { class: "btn primary", disabled: !state.yaml, onclick: download }, "Download pseudonom.yaml")),
+      ownLists().length ? h("p", { class: "note" }, "This config uses your own word lists. They are not inside the config: save each one into a folder called ", h("code", {}, "wordlists"),
+        " next to it, and commit them together. ", ownLists().map((l) => [h("button", { class: "link", onclick: () => downloadList(l.name) }, l.name + ".txt"), " "])) : null,
       h("textarea", { readonly: "", spellcheck: "false", "aria-label": "Exported configuration" }, state.yaml),
       h("p", { class: "muted", style: "margin:10px 0 0" }, "Then: ", h("code", {}, "pseudonom run -c pseudonom.yaml" + (inPlace ? " --confirm-database " + state.database : "")))));
 }
 
+// ---------- pattern reference -------------------------------------------------
+
+async function loadPatterns() {
+  try { state.ref = await api("GET", "/api/patterns"); } catch (e) { state.error = e.message; }
+  render(); tryNow();
+}
+
+let trySeq = 0, tryTimer = null;
+async function tryNow() {
+  const seq = ++trySeq, t = state.tryIt, out = $("try_result");
+  if (!out) return;
+  if (!t.value.trim()) { out.textContent = "\u00a0"; return; }
+  try {
+    const res = await api("POST", "/api/try", { pattern: t.pattern, value: t.value, options: t.pattern === "fixed" ? { value: "REDACTED" } : {} });
+    if (seq === trySeq) out.textContent = res.null ? "NULL" : res.result;
+  } catch (e) { if (seq === trySeq) out.textContent = e.message; }
+}
+
+function viewPatterns() {
+  const ref = state.ref;
+  if (!ref) return h("div", { class: "panel" }, "Loading…");
+  const t = state.tryIt;
+  const listLabel = (n) => (state.lists.find((l) => l.name === n) || { label: n }).label;
+  const cats = [];
+  for (const p of ref.patterns) if (!cats.includes(p.category)) cats.push(p.category);
+  return h("div", {},
+    h("div", { class: "panel" },
+      h("h2", {}, "Try a pattern"),
+      h("p", { class: "lead" }, "Type any value to see what a pattern makes of it. Results use " + state.meta.key + ", so they match the previews and the sample run."),
+      h("div", { class: "grid" },
+        h("div", {}, h("label", { for: "try_pattern" }, "Pattern"),
+          h("select", { id: "try_pattern", onchange: (e) => { t.pattern = e.target.value; tryNow(); } },
+            cats.map((cat) => h("optgroup", { label: cat }, ref.patterns.filter((p) => p.category === cat).map((p) =>
+              h("option", { value: p.name, selected: p.name === t.pattern }, p.label)))))),
+        h("div", {}, h("label", { for: "try_value" }, "Value"),
+          h("input", { id: "try_value", type: "text", value: t.value, placeholder: "e.g. " + ref.patterns.find((p) => p.name === t.pattern).example, autocomplete: "off", spellcheck: "false",
+            oninput: (e) => { t.value = e.target.value; clearTimeout(tryTimer); tryTimer = setTimeout(tryNow, 150); } })),
+        h("div", {}, h("label", {}, "Becomes"), h("div", { class: "result", id: "try_result", role: "status" }, "\u00a0")))),
+    h("div", { class: "panel" },
+      h("h2", {}, "Patterns and the types of data they are for"),
+      h("p", { class: "lead" }, "Each pattern replaces one type of data. The examples are worked as if in the row of " + ref.row +
+        ", which is why the email follows the name and the ZIP code belongs to the city."),
+      h("div", { class: "scroll" }, h("table", { class: "ref" },
+        h("thead", {}, h("tr", {}, h("th", {}, "Type of data"), h("th", {}, "What the pattern does"), h("th", {}, "Example"), h("th", {}, "Suggested for columns"), h("th", {}, "Draws on"))),
+        h("tbody", {}, cats.flatMap((cat) => [
+          h("tr", { class: "cat" }, h("td", { colspan: "5" }, cat)),
+          ...ref.patterns.filter((p) => p.category === cat).map((p) => h("tr", {},
+            h("td", { class: "name" }, h("b", {}, p.label), h("code", {}, p.name),
+              p.value_only ? h("div", {}, h("span", { class: "tag good", title: "The same value gets the same replacement in every column and table, so this pattern can be used on a key and on the foreign keys that point at it." }, "safe for keys")) : null,
+              h("div", {}, h("button", { class: "link", onclick: () => { t.pattern = p.name; t.value = p.example; window.scrollTo(0, 0); render(); tryNow(); } }, "Try it"))),
+            h("td", { style: "min-width:260px" }, p.description,
+              (p.options || []).map((o) => h("div", { class: "muted", style: "margin-top:4px" }, h("code", {}, o.name), o.default ? "default " + o.default + ". " : "", o.description))),
+            h("td", { class: "ex" }, h("div", {}, p.example), h("div", { class: "now" }, "→ " + (p.name === "null" ? "NULL" : p.after))),
+            h("td", { style: "min-width:200px" },
+              (p.hint.names || []).map((n) => h("code", {}, n)),
+              p.hint.values ? h("div", { class: "muted" }, (p.hint.names ? "or values: " : "values: ") + p.hint.values) : null,
+              !p.hint.names && !p.hint.values ? h("span", { class: "muted" }, "Never suggested; choose it yourself.") : null),
+            h("td", { style: "min-width:170px" },
+              (p.lists || []).map((n) => h("div", {}, h("button", { class: "link", onclick: () => { state.wl.current = n; go("lists"); } }, listLabel(n)))),
+              p.row ? h("div", { class: "muted" }, "Reads " + p.row + ".") : null,
+              !(p.lists || []).length && !p.row ? h("span", { class: "muted" }, "The value alone") : null))),
+        ])))),
+      h("p", { class: "muted", style: "margin:12px 0 0" }, "Column names are compared ignoring case and separators (FirstName, first-name and first_name are the same), and names shown are examples, not the whole rule. ",
+        "Suggestions are a starting point: check every column yourself.")));
+}
+
+// ---------- word lists --------------------------------------------------------
+
+async function refreshLists() {
+  state.lists = (await api("GET", "/api/wordlists")).lists;
+}
+
+async function loadLists(name) {
+  const w = state.wl;
+  if (name) w.current = name;
+  w.busy = true; w.error = ""; render();
+  try {
+    await refreshLists();
+    const res = await api("GET", "/api/wordlist?name=" + encodeURIComponent(w.current));
+    w.text = w.saved = res.text;
+  } catch (e) { w.error = e.message; }
+  w.busy = false; render();
+}
+
+// A changed list changes what everything is replaced with.
+function listsChanged() {
+  state.sample = null; state.ref = null;
+  for (const t of Object.values(state.tables)) refreshPreview(t);
+}
+
+async function saveList(text) {
+  const w = state.wl;
+  w.error = ""; w.notice = "";
+  try {
+    const res = await api("PUT", "/api/wordlist", { name: w.current, text });
+    w.notice = res.custom ? "Saved: " + res.count.toLocaleString() + " words. Previews and runs in this session now use this list."
+      : "This is the built-in list, unchanged.";
+    listsChanged();
+    await loadLists();
+  } catch (e) { w.text = text; w.error = e.message; render(); }
+}
+
+async function resetList() {
+  const w = state.wl;
+  if (!confirm("Go back to the built-in list? Your version is discarded.")) return;
+  try { await api("DELETE", "/api/wordlist?name=" + encodeURIComponent(w.current)); w.notice = "Back to the built-in list."; w.error = ""; listsChanged(); await loadLists(); }
+  catch (e) { w.error = e.message; render(); }
+}
+
+function viewLists() {
+  const w = state.wl;
+  const cur = state.lists.find((l) => l.name === w.current);
+  const side = h("div", { class: "panel tables" }, state.lists.map((l) =>
+    h("div", { class: "t" + (l.name === w.current ? " on" : ""), onclick: () => { w.notice = ""; loadLists(l.name); } },
+      h("span", { title: l.label }, l.label), l.custom ? h("span", { class: "tag own" }, "yours") : null, h("small", {}, l.count.toLocaleString()))));
+  if (!cur) return h("div", { class: "split" }, side, h("div", { class: "panel" }, w.error || "Loading…"));
+  const lens = Object.keys(cur.by_length || {}).map(Number).sort((a, b) => a - b);
+  const most = Math.max(1, ...Object.values(cur.by_length || {}));
+  const dirty = () => { const b = $("wl_save"); if (b) b.disabled = $("wl_text").value === w.saved; };
+  return h("div", { class: "split" }, side,
+    h("div", { class: "panel" },
+      h("div", { class: "bar" },
+        h("div", { class: "grow" }, h("h2", {}, cur.label, cur.custom ? h("span", { class: "tag own" }, "yours") : null),
+          h("span", { class: "muted" }, cur.count.toLocaleString() + (cur.editable ? " words" : " ZIP codes") + (cur.custom ? "" : " · built in"))),
+        cur.editable ? h("button", { class: "btn", onclick: () => $("wl_file").click(), title: "Replace this list with a text file: one word per line" }, "Upload file…") : null,
+        h("button", { class: "btn", id: "wl_download", onclick: () => save(cur.name + (cur.editable ? ".txt" : ".tsv"), $("wl_text").value) }, "Download"),
+        cur.editable && cur.custom ? h("button", { class: "btn", onclick: resetList }, "Reset to built-in") : null,
+        cur.editable ? h("button", { class: "btn primary", id: "wl_save", disabled: w.text === w.saved, onclick: () => saveList($("wl_text").value) }, "Save changes") : null),
+      h("input", { type: "file", id: "wl_file", class: "hide", accept: ".txt,.csv,.tsv,.lst,text/plain",
+        onchange: async (e) => { const f = e.target.files[0]; if (f) saveList(await f.text()); e.target.value = ""; } }),
+      h("p", { class: "lead" }, cur.description),
+      w.error ? h("p", { class: "note err", role: "alert" }, w.error) : null,
+      w.notice ? h("p", { class: "note ok", role: "status" }, w.notice) : null,
+      cur.used_by.length ? h("p", {}, h("span", { class: "muted" }, "Used by: "), cur.used_by.map((n, i) => [i ? ", " : "", patternInfo(n).label])) : null,
+      cur.editable ? [
+        h("p", { class: "muted" }, "A value is replaced by a word of the same length, so what matters is how many words there are of each length. A length with fewer than 75 is topped up by joining two shorter words (of three letters or more) to make that length. Only lengths under six, which cannot be split, can run out; then a made-up word is used."),
+        h("div", { class: "hist", "aria-label": "Words by length" }, lens.flatMap((n) => [
+          h("span", {}, n + (n === 1 ? " letter" : " letters")), h("div", {}, h("div", { class: "b", style: "width:" + (100 * cur.by_length[n] / most).toFixed(1) + "%" })), h("span", {}, cur.by_length[n].toLocaleString())])),
+      ] : null,
+      h("label", { for: "wl_text" }, cur.editable ? "One word per line: letters a–z only. Lines starting with # are ignored." : "ZIP code, city, state"),
+      h("textarea", { id: "wl_text", class: "words", spellcheck: "false", readonly: cur.editable ? null : "", value: w.text,
+        oninput: (e) => { w.text = e.target.value; dirty(); } }),
+      cur.editable ? h("p", { class: "muted", style: "margin:10px 0 0" },
+        "The lists are part of the mapping: with the same key, a different list gives different replacements, so change them before data is shared, not between runs that must agree. ",
+        "A list changed here stays in this session; the exported config refers to it as ", h("code", {}, "wordlists/" + cur.name + ".txt"), " and step 3 offers the file to save next to the config.") : null));
+}
+
 // ---------- shell -------------------------------------------------------------
+
+function go(step) {
+  if (step === 2) state.sample = null; // columns may change, so an old sample would mislead
+  state.step = step; state.error = ""; render();
+  if (step === 3) buildYAML();
+  if (step === "patterns") loadPatterns();
+  if (step === "lists") loadLists();
+}
 
 function render() {
   const keep = document.activeElement && document.activeElement.id;
   $("nav").replaceChildren(...[[1, "1 · Source"], [2, "2 · Columns"], [3, "3 · Output & run"]].map(([n, label]) =>
-    h("button", { class: state.step === n ? "on" : "", disabled: n > 1 && !state.connected,
-      onclick: () => { state.step = n; state.error = ""; render(); if (n === 3) buildYAML(); } }, label)));
-  const view = state.step === 1 ? viewSource() : state.step === 2 ? viewColumns() : viewOutput();
+    h("button", { class: state.step === n ? "on" : "", disabled: n > 1 && !state.connected, onclick: () => go(n) }, label)),
+    h("span", { class: "sep" }),
+    h("button", { class: state.step === "patterns" ? "on" : "", id: "nav_patterns", onclick: () => go("patterns"), title: "What each pattern does, with examples" }, "Patterns"),
+    h("button", { class: state.step === "lists" ? "on" : "", id: "nav_lists", onclick: () => go("lists"), title: "The names and words replacements are drawn from" },
+      "Word lists" + (ownLists().length ? " (" + ownLists().length + " yours)" : "")));
+  const view = state.step === 1 ? viewSource() : state.step === 2 ? viewColumns() : state.step === 3 ? viewOutput()
+    : state.step === "patterns" ? viewPatterns() : viewLists();
   $("main").replaceChildren(state.error ? h("p", { class: "note err", role: "alert" }, state.error) : "", view);
-  if (keep && $(keep)) { const el = $(keep); el.focus(); if (el.setSelectionRange && el.type !== "checkbox") { const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) {} } }
+  if (keep && $(keep)) { const el = $(keep); el.focus(); if (el.setSelectionRange && el.type !== "checkbox" && el.tagName !== "TEXTAREA") { const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) {} } }
 }
 
 $("loadBtn").onclick = () => $("loadFile").click();
@@ -662,8 +932,11 @@ $("loadFile").onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   try {
-    const cfg = await api("POST", "/api/import", { yaml: await file.text() });
-    state.imported = cfg;
+    const res = await api("POST", "/api/import", { yaml: await file.text() });
+    const cfg = res.config;
+    await refreshLists();
+    if (res.lists_loaded.length) listsChanged();
+    state.imported = cfg; state.sample = null;
     const inPlace = cfg.mode === "in_place";
     if (inPlace) { state.out.type = "in_place"; cfg.source = cfg.target; }
     else { state.out.type = cfg.output.type; state.out.path = cfg.output.path || ""; state.out.if_exists = cfg.output.if_exists || "fail"; }
@@ -679,14 +952,17 @@ $("loadFile").onchange = async (e) => {
     } else {
       for (const t of cfg.tables) if (state.tableNames.includes(t.name) || state.tableNames.length === 1) await loadTable(state.tableNames.length === 1 ? state.tableNames[0] : t.name);
     }
-    state.error = emptied.length ? "This config empties " + emptied.join(", ") + " (truncate: true). The page cannot show or keep that setting: a config exported from here will not include it, so add it back by hand." : "";
+    const notes = [];
+    if (emptied.length) notes.push("This config empties " + emptied.join(", ") + " (truncate: true). The page cannot show or keep that setting: a config exported from here will not include it, so add it back by hand.");
+    if (res.lists_missing.length) notes.push("This config uses its own word lists for " + res.lists_missing.join(", ") + ", but their files were not found from the folder pseudonom was started in. Upload them on the Word lists page; until then the built-in lists are used and replacements will differ from the pipeline's.");
+    state.error = notes.join(" ");
   } catch (err) { state.error = "Could not load that config: " + err.message; }
   e.target.value = "";
   render();
 };
 
 (async () => {
-  try { state.meta = await api("GET", "/api/meta"); render(); }
+  try { state.meta = await api("GET", "/api/meta"); await refreshLists(); render(); }
   catch (e) { $("main").replaceChildren(h("p", { class: "note err" }, e.message)); }
 })();
 </script>

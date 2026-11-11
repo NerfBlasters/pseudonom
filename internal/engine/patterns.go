@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/NerfBlasters/pseudonom/internal/data"
 )
 
 // Roles let patterns in one row find each other: an email is rebuilt from the
@@ -92,6 +95,15 @@ type Pattern struct {
 	Description string   `json:"description"`
 	Role        string   `json:"role,omitempty"`
 	Options     []Option `json:"options,omitempty"`
+	// Example is a value this pattern is typically used on.
+	Example string `json:"example,omitempty"`
+	// Lists names the word lists the pattern draws replacements from.
+	Lists []string `json:"lists,omitempty"`
+	// Row says which other columns of the row the pattern looks at, if any.
+	Row string `json:"row,omitempty"`
+	// ValueOnly is true when the same value gets the same replacement in
+	// every column, which is what a key and its foreign keys need.
+	ValueOnly bool `json:"value_only"`
 
 	apply func(e *Engine, c *Ctx, v string) string
 }
@@ -204,6 +216,93 @@ var patterns = []Pattern{
 		Description: "Discard the value entirely (NULL in databases, null in JSON, empty in CSV)."},
 }
 
+// extras holds the reference details of each pattern: an example value, the
+// word lists it draws on and the row columns it reads.
+var extras = map[string]struct {
+	example string
+	lists   []string
+	row     string
+}{
+	Keep:             {example: "Gold tier"},
+	"given_name":     {example: "Maria", lists: []string{data.ListGiven}},
+	"family_name":    {example: "Hernandez-O'Neil", lists: []string{data.ListFamily}},
+	"full_name":      {example: "Dr. Maria Hernandez", lists: []string{data.ListGiven, data.ListFamily}},
+	"email":          {example: "maria.hernandez@acme-widgets.com", lists: []string{data.ListGiven, data.ListFamily, data.ListAdjectives, data.ListNouns}, row: "the row's first, last or full name columns"},
+	"username":       {example: "mhernandez84", lists: []string{data.ListGiven, data.ListFamily}, row: "the row's first, last or full name columns"},
+	"company":        {example: "Acme Widgets, LLC", lists: []string{data.ListAdjectives, data.ListNouns}},
+	"date_of_birth":  {example: "1984-03-17"},
+	"phone":          {example: "+1 (217) 555-0142"},
+	"street_address": {example: "1420 N Oak Street, Apt 4B", lists: []string{data.ListStreets}},
+	"city":           {example: "Springfield", lists: []string{data.ListPlaces}, row: "the row's state and postal code columns"},
+	"state":          {example: "IL"},
+	"postal_code":    {example: "62704", lists: []string{data.ListPlaces}, row: "the row's city and state columns"},
+	"full_address":   {example: "1420 N Oak Street, Springfield, IL 62704", lists: []string{data.ListStreets, data.ListPlaces}},
+	"ssn":            {example: "078-05-1120"},
+	"credit_card":    {example: "4111 1111 1111 1111"},
+	"uuid":           {example: "3f2b8c1e-9a4d-4e7b-8f21-6c5d0a9b7e34"},
+	"scramble":       {example: "AB-4471-KQ"},
+	"token":          {example: "cust_8841"},
+	"ip_address":     {example: "203.0.113.42"},
+	"mac_address":    {example: "00:1A:2B:3C:4D:5E"},
+	"hostname":       {example: "mail.acme-widgets.com", lists: []string{data.ListAdjectives, data.ListNouns}, row: "the row's name columns, for machine names such as maria-laptop"},
+	"url":            {example: "https://portal.acme-widgets.com/account?id=8841", lists: []string{data.ListAdjectives, data.ListNouns}},
+	"date":           {example: "2024-03-17 14:05:00", row: "the row's other replaced columns, which decide how far the row's dates move"},
+	"numeric_noise":  {example: "$84,250.00"},
+	"free_text":      {example: "Call Maria on (217) 555-0142 or write to maria.hernandez@acme-widgets.com", lists: []string{data.ListGiven, data.ListFamily, data.ListAdjectives, data.ListNouns}, row: "the row's name columns, whose names are found in the text"},
+	"mask":           {example: "AB-4471-KQ"},
+	"fixed":          {example: "anything"},
+	Null:             {example: "anything"},
+}
+
+func init() {
+	for i := range patterns {
+		p := &patterns[i]
+		x := extras[p.Name]
+		p.Example, p.Lists, p.Row = x.example, x.lists, x.row
+		p.ValueOnly = ValueOnly(p.Name, nil)
+	}
+}
+
+// exampleRow is the row the reference examples are worked in, so that an
+// email can be shown following its name and a ZIP code its city.
+type exampleRow struct{}
+
+func (exampleRow) Role(_, role string) (string, bool) {
+	switch role {
+	case RoleGiven:
+		return "Maria", true
+	case RoleFamily:
+		return "Hernandez", true
+	case RoleCity:
+		return "Springfield", true
+	case RoleState:
+		return "IL", true
+	case RoleZip:
+		return "62704", true
+	}
+	return "", false
+}
+
+// Try applies a pattern to one value outside any table, for the pattern
+// reference. With inRow the value is treated as part of the example row
+// (Maria Hernandez of Springfield, IL 62704).
+func (e *Engine) Try(name string, options map[string]string, v string, inRow bool) (string, error) {
+	if _, ok := byName[name]; !ok {
+		return "", fmt.Errorf("unknown pattern %q", name)
+	}
+	switch name {
+	case Keep:
+		return v, nil
+	case Null:
+		return "", nil
+	}
+	c := &Ctx{Options: options, Anchor: "example"}
+	if inRow {
+		c.Rec = exampleRow{}
+	}
+	return e.Apply(name, c, v), nil
+}
+
 var byName = func() map[string]*Pattern {
 	m := map[string]*Pattern{}
 	for i := range patterns {
@@ -300,7 +399,7 @@ func (e *Engine) sub(ns string) *Engine {
 	}
 	if e.subs[ns] == nil {
 		s := e.seed("namespace", ns, 0)
-		e.subs[ns] = New(s[:])
+		e.subs[ns] = NewWithLists(s[:], e.lists)
 	}
 	return e.subs[ns]
 }

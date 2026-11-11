@@ -21,6 +21,7 @@ import (
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
 	"github.com/NerfBlasters/pseudonom/internal/data"
+	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/store"
 )
 
@@ -204,7 +205,7 @@ func TestServers(t *testing.T) {
 			if err != nil || len(infos) != 13 || infos[3].Suggestion.Pattern != "email" || infos[0].Type == "" {
 				t.Errorf("inspect: %v %+v", err, infos)
 			}
-			_, before, after, err := Preview(context.Background(), s2, cfg.Tables[1], []byte(key), 2)
+			_, before, after, err := Preview(context.Background(), s2, cfg.Tables[1], engine.New([]byte(key)), 2)
 			if err != nil || len(before) != 2 || before[0][1] != "Alice" || after[0][1] != first.String {
 				t.Errorf("preview: %v %v %v", err, before, after)
 			}
@@ -361,6 +362,54 @@ func TestServers(t *testing.T) {
 				}
 				if s.kind == config.MSSQL && count(`SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 1 OR is_not_trusted = 1`) != 0 {
 					t.Errorf("a foreign key was left disabled or untrusted")
+				}
+			})
+			// A replacement too long for its column must stop the run, on
+			// every write path. Cutting it short to fit would be silent
+			// data loss, and could make two values the same.
+			t.Run("too long", func(t *testing.T) {
+				for _, db := range []string{"psn_long", "psn_long_out"} {
+					admin.Exec("DROP DATABASE IF EXISTS " + db)
+					exec(t, admin, s.create(db))
+				}
+				dsn, outDSN := fmt.Sprintf(tmpl, "psn_long"), fmt.Sprintf(tmpl, "psn_long_out")
+				db, out := open(t, s.kind, dsn), open(t, s.kind, outDSN)
+				defer db.Close()
+				defer out.Close()
+				for _, d := range []*sql.DB{db, out} {
+					exec(t, d, "CREATE TABLE codes (id INT NOT NULL PRIMARY KEY, code VARCHAR(4))")
+				}
+				exec(t, db, "INSERT INTO codes VALUES (1, 'ab'), (2, 'cd')")
+				cols := []config.Column{{Name: "id", Pattern: "keep"}, {Name: "code", Pattern: "fixed", Options: map[string]string{"value": "REDACTED"}}}
+				check := func(d *sql.DB, want int) {
+					t.Helper()
+					var n, cut int
+					d.QueryRow(`SELECT COUNT(*) FROM codes`).Scan(&n)
+					d.QueryRow(`SELECT COUNT(*) FROM codes WHERE code = 'REDA'`).Scan(&cut)
+					if n != want || cut != 0 {
+						t.Errorf("%d rows (want %d), %d of them cut short to REDA", n, want, cut)
+					}
+				}
+				cp := &config.Config{Version: 1, Source: config.Endpoint{Type: s.kind}, Output: config.Endpoint{Type: s.kind},
+					Tables: []config.Table{{Name: "codes", Columns: cols}}}
+				if _, err := Run(context.Background(), cp, Options{Key: []byte(key), Getenv: env(map[string]string{"PSEUDONOM_SOURCE_DSN": dsn, "PSEUDONOM_OUTPUT_DSN": outDSN})}); err == nil {
+					t.Error("copy: an over-long value was written without complaint")
+				}
+				check(out, 0)
+				ip := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: s.kind}, Tables: []config.Table{{Name: "codes", Columns: cols}}}
+				if _, err := Run(context.Background(), ip, Options{Key: []byte(key), Getenv: env(map[string]string{"PSEUDONOM_TARGET_DSN": dsn}), ConfirmDatabase: "psn_long"}); err == nil {
+					t.Error("in place: an over-long value was written without complaint")
+				}
+				check(db, 2)
+				// One that fits goes through the same paths untouched.
+				cols[1].Options = map[string]string{"value": "abcd"}
+				if _, err := Run(context.Background(), ip, Options{Key: []byte(key), Getenv: env(map[string]string{"PSEUDONOM_TARGET_DSN": dsn}), ConfirmDatabase: "psn_long", Force: true}); err != nil {
+					t.Fatal(err)
+				}
+				var fit int
+				db.QueryRow(`SELECT COUNT(*) FROM codes WHERE code = 'abcd'`).Scan(&fit)
+				if fit != 2 {
+					t.Errorf("%d rows hold the value that fits, want 2", fit)
 				}
 			})
 		})

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/data"
 	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/store"
 )
@@ -47,6 +47,8 @@ type Report struct {
 	// InPlace and Database are set when a database was rewritten in place.
 	InPlace  bool   `json:"in_place,omitempty"`
 	Database string `json:"database,omitempty"`
+	// Wordlists describes the word lists that replaced built-in ones.
+	Wordlists []string `json:"wordlists,omitempty"`
 	// ForeignKeys counts the constraints whose columns were rewritten on
 	// both ends and re-verified afterwards.
 	ForeignKeys int     `json:"foreign_keys,omitempty"`
@@ -73,6 +75,44 @@ type Options struct {
 	Progress func(table string, rows, total int64)
 	// DryRun reads and transforms everything but writes nothing.
 	DryRun bool
+	// Lists, when set, are the custom word lists to use (list name to
+	// words), instead of the files named in the config. The UI sets them
+	// from what was edited in the page.
+	Lists map[string][]string
+}
+
+// LoadLists reads the word list files a config names.
+func LoadLists(cfg *config.Config) (map[string][]string, error) {
+	out := map[string][]string{}
+	for name := range cfg.Wordlists {
+		path := cfg.WordlistPath(name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("word list %s: %w", name, err)
+		}
+		words, err := data.ParseWords(string(b))
+		if err != nil {
+			return nil, fmt.Errorf("word list %s (%s): %w", name, path, err)
+		}
+		out[name] = words
+	}
+	return out, nil
+}
+
+// NewEngine returns the engine for a key and a set of custom word lists, and
+// a description of each list for the report.
+func NewEngine(key []byte, custom map[string][]string) (*engine.Engine, []string, error) {
+	lists, err := data.NewLists(custom)
+	if err != nil {
+		return nil, nil, err
+	}
+	var notes []string
+	for _, name := range data.EditableNames() {
+		if w, ok := custom[name]; ok {
+			notes = append(notes, fmt.Sprintf("%s: your own list of %d words", name, len(w)))
+		}
+	}
+	return engine.NewWithLists(key, lists), notes, nil
 }
 
 // ResolveKey returns the key for a run and a description of where it came
@@ -200,8 +240,17 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 	if err != nil {
 		return nil, err
 	}
-	eng := engine.New(key)
-	rep := &Report{Key: keySource, DryRun: opts.DryRun}
+	custom := opts.Lists
+	if custom == nil {
+		if custom, err = LoadLists(cfg); err != nil {
+			return nil, err
+		}
+	}
+	eng, listNotes, err := NewEngine(key, custom)
+	if err != nil {
+		return nil, err
+	}
+	rep := &Report{Key: keySource, DryRun: opts.DryRun, Wordlists: listNotes}
 
 	if cfg.Mode == config.InPlace {
 		if err := runInPlace(ctx, cfg, eng, opts, rep); err != nil {
@@ -401,14 +450,22 @@ func finish(rep *Report, eng *engine.Engine, start time.Time) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%d values could not be given a unique replacement and share one with another value", rep.Collisions))
 	}
 	for _, t := range rep.Tables {
-		for _, c := range t.Columns {
-			seen := c.Changed + c.Unchanged
-			if seen >= 20 && c.Unchanged*2 > seen {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s.%s: %d of %d values were left unchanged by pattern %s; check that the pattern suits the column",
-					t.Name, c.Name, c.Unchanged, seen, c.Pattern))
-			}
+		rep.Warnings = append(rep.Warnings, unchangedWarnings(t.Name, t.Columns, 20)...)
+	}
+}
+
+// unchangedWarnings names the columns in which a pattern left most values as
+// they were, once at least min values have been seen.
+func unchangedWarnings(table string, cols []ColStat, min int64) []string {
+	var out []string
+	for _, c := range cols {
+		seen := c.Changed + c.Unchanged
+		if reportsUnchanged(c.Pattern) && seen >= min && c.Unchanged*2 > seen {
+			out = append(out, fmt.Sprintf("%s.%s: %d of %d values were left unchanged by pattern %s; check that the pattern suits the column",
+				table, c.Name, c.Unchanged, seen, c.Pattern))
 		}
 	}
+	return out
 }
 
 func runJSON(ctx context.Context, cfg *config.Config, js *store.JSONSource, eng *engine.Engine, srcConn, outConn store.Conn, opts Options, rep *Report) error {
@@ -489,68 +546,4 @@ func runJSON(ctx context.Context, cfg *config.Config, js *store.JSONSource, eng 
 	rep.Tables = append(rep.Tables, TableReport{Name: tbl.Name, Rows: rows, Output: outConn.Path, Columns: tr.ColStats()})
 	finish(rep, eng, start)
 	return nil
-}
-
-// Preview returns the first n rows of a table before and after the config is
-// applied, as display strings. Nothing is written anywhere.
-func Preview(ctx context.Context, src store.Source, tbl config.Table, key []byte, n int) (cols []string, before, after [][]string, err error) {
-	eng := engine.New(key)
-	srcCols, err := src.Columns(ctx, tbl.Name)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for _, c := range srcCols {
-		cols = append(cols, c.Name)
-	}
-	render := func(row []any) []string {
-		out := make([]string, len(row))
-		for i, v := range row {
-			out[i] = store.Text(v)
-		}
-		return out
-	}
-	if js, ok := src.(*store.JSONSource); ok {
-		idx := map[string]int{}
-		for i, c := range cols {
-			idx[c] = i
-		}
-		flat := func(rec any) []string {
-			row := make([]string, len(cols))
-			seen := make([]bool, len(cols))
-			store.Leaves(rec, "", func(p string, v any) {
-				if i, ok := idx[p]; ok && !seen[i] {
-					seen[i] = true
-					if num, isNum := v.(json.Number); isNum {
-						v = num.String()
-					}
-					row[i] = store.Text(v)
-				}
-			})
-			return row
-		}
-		tr := NewJSONTransformer(eng, tbl, "keep")
-		err = js.Records(ctx, n, func(rec any) error {
-			before = append(before, flat(rec))
-			if err := tr.Apply(rec); err != nil {
-				return err
-			}
-			after = append(after, flat(rec))
-			return nil
-		})
-		return cols, before, after, err
-	}
-	planned, drop, _, _, err := plan(tbl, srcCols, "keep")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	tr := NewTransformer(eng, planned, drop, tbl.DateAnchor)
-	rows, err := src.Sample(ctx, tbl.Name, n)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for _, r := range rows {
-		before = append(before, render(r))
-		after = append(after, render(tr.Apply(r)))
-	}
-	return cols, before, after, nil
 }

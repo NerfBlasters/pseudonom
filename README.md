@@ -27,7 +27,9 @@ Server. It is one static binary with no runtime dependencies.
 1. **Configure in a browser.** `pseudonom ui` opens a local web page. Pick the
    source, pick tables, look at each column with sample rows, and choose a
    pattern per column. pseudonom suggests patterns for columns that look like
-   personal data; a live preview shows the result.
+   personal data; a live preview shows the result. A **sample run** puts the
+   first rows of every table through the whole config and shows them before
+   and after, without writing anything.
 2. **Export the config.** The page produces a `pseudonom.yaml` that describes
    what to do to which column. It contains no hosts or credentials.
 3. **Run it anywhere.** `pseudonom run -c pseudonom.yaml` applies the config
@@ -64,6 +66,16 @@ PSEUDONOM_KEY=$(pseudonom keygen) pseudonom run -c examples/pseudonom.yaml
 - **Length, case and punctuation.** Replacements have the same number of
   characters, the same UPPER / lower / Title casing, and every space, hyphen,
   apostrophe and bracket where it was. Fixed-width columns keep fitting.
+- **Accented characters.** A name, company, street or place written with
+  accented Latin letters keeps exactly those characters: `María` might become
+  `Emíka`, `Gonçalves` `Wençworth`. The accented letter lands on its plain
+  form if the replacement has one, otherwise on the nearest vowel (for a
+  vowel) or consonant, so a replacement can stop being a dictionary word.
+  The same name with and without its accent gets the same replacement apart
+  from the accent, unless that spelling is already taken or would rebuild
+  the original, in which case another word is used. A name made up entirely
+  of accented letters loses them, since nothing else can be made of them. Other scripts (Cyrillic, Greek, CJK and so on) are
+  replaced character by character within the same script.
 - **Validity.** City, state and ZIP still agree. Card numbers keep their
   issuer prefix and Luhn validity. SSNs are structurally valid. UUIDs keep
   their version. Private IP addresses stay in their private range.
@@ -125,6 +137,53 @@ gained a column the config has never seen, instead of copying a new field of
 personal data into the sanitized output unreviewed.
 
 Tables that are not listed are not read and not written.
+
+## Word lists
+
+Names, street names and the words that make up company and domain names are
+drawn from lists built into the program:
+
+| List | Used for | Built in |
+| --- | --- | --- |
+| `given` | first names, and the first-name part of emails and usernames | 2,848 U.S. Census first names |
+| `family` | surnames, likewise | 6,000 U.S. Census surnames |
+| `streets` | the name part of a street address | 384 words |
+| `adjectives`, `nouns` | joined to make company and domain words (`bluekite`) | 74 and 79 words |
+| `places` | city and ZIP code replacements | every US ZIP code with its city and state; read-only |
+
+To use your own, say names that suit your users' countries, name the files in
+the config. Paths are looked up from the folder the config file is in.
+
+```yaml
+wordlists:
+  given: wordlists/given.txt
+  family: wordlists/family.txt
+```
+
+A list is a text file with one word per line, made of the letters a to z
+only (words are re-cased to match what they replace, and also end up inside
+email addresses and domain names). Lines starting with `#` are ignored.
+`pseudonom wordlists` lists them and `pseudonom wordlists given` prints one
+as a starting point. In the GUI, the **Word lists** page shows every list
+and lets you edit, upload, download or reset each; a config exported after
+that names the files, and step 3 offers them to save next to it.
+
+Two things to know:
+
+- **The lists are part of the mapping.** The same key with a different list
+  gives different replacements. Change lists before sanitized data is shared,
+  not between runs that have to agree, and commit the list files with the
+  config.
+- **A value is replaced by a word of its own length**, so what matters is
+  how many words a list has of each length. Where a length has fewer than 75,
+  the choices are topped up by joining two shorter words of three letters or
+  more (`annmarie`, `oakridge`), so long values still get readable, distinct
+  replacements. Lengths under six cannot be split; if their words are all
+  taken by other values, a made-up word of that length is used. The Word
+  lists page shows how many words there are of each length.
+
+Replacing a name list does not stop the built-in names being recognized as
+names when a full name or an email is taken apart.
 
 ## Connections, credentials and the key
 
@@ -326,6 +385,120 @@ other hostname are refused, so other sites open in your browser cannot reach
 it. Database details typed into the page are held in memory until you stop
 the program; they are not written to disk or into the exported config.
 
+Besides the three steps, the page has:
+
+- **Sample run** (step 3): reads the first 10 to 500 rows of each selected
+  table, applies the config as a run would, and shows every row before and
+  after, with values that came out unchanged highlighted. The sanitized rows
+  can be saved as CSV. It writes nothing. One difference from a full run: an
+  email, username or hostname in a table with no name columns is matched to
+  the people in the sampled rows only, where a run reads every table's names
+  first.
+- **Patterns**: every pattern with the type of data it is for, a worked
+  example, the column names and values it is suggested for, the word lists it
+  draws on and whether it can be used on keys. Any value can be tried against
+  any pattern.
+- **Word lists**: see [Word lists](#word-lists). Lists edited in the page are
+  held in memory for the session.
+
+## Threat model: can the output be reversed?
+
+pseudonom pseudonymizes; it does not anonymize. The output is much safer to
+hand to developers and tools than production data, but it is not public
+data, and it should not be treated as such.
+
+**The key is the whole secret.** Every replacement is derived from the key
+with HMAC-SHA256. Knowing how pseudonom works, which anyone can, gives no way
+to compute a replacement backwards or to test a guess at an original value.
+It follows that:
+
+- With the key, most values can be recovered: digit and identifier
+  replacements can be undone directly, names and emails by running candidate
+  values forward and matching, and SSNs and phone numbers by trying them all.
+  Guard the key like access to production.
+- A guessable key is as bad as a leaked one. Any key of 16 characters or
+  more is accepted; use `pseudonom keygen`.
+- If separate runs do not have to agree with each other, do not keep a key at
+  all. With `PSEUDONOM_KEY` unset a random one is used for the run and then
+  gone, and nothing can reverse the output.
+
+**What someone without the key can still learn:**
+
+- *What is kept on purpose.* State, a phone number's country and area code,
+  a card's issuer prefix, the year of birth, public mail domains
+  (`gmail.com`), a MAC address's vendor prefix, URL paths, and every value's
+  length, casing, punctuation and accented characters. Columns set to `keep`
+  are untouched.
+- *Other people, from one known person.* Names are mapped word by word and
+  the same everywhere. Someone who can find a row they know (their own, a
+  colleague's) learns what "John" became for every John in the data, and
+  likewise a surname or a company's email domain.
+- *Common values, by counting.* The most frequent replacement surname is
+  probably the most frequent real one, and the busiest replacement city in a
+  state probably its largest. The consistency that keeps joins working is
+  what makes this possible.
+- *Individuals, by linking.* Year of birth, state, dates moved by at most
+  `max_days`, amounts moved by at most `percent`, and whatever is kept can
+  together single a person out for someone holding another dataset to match
+  against.
+- *Whatever free text still says.* `free_text` replaces emails, phone
+  numbers, SSNs, card numbers, IPs, URLs and the row's own names. Other
+  names in notes pass through.
+
+To reduce these: `null`, `fixed` or `mask` columns nobody needs; use `token`
+or `scramble` where realism does not matter; raise `max_days` and `percent`;
+give a column its own `namespace` option so its values are not mapped like
+the same values elsewhere (at the cost of joins on it).
+
+**In-place runs leave the originals in the database's storage.** Rows are
+rewritten with ordinary updates and nothing is cleaned up afterwards, so the
+old values can remain in dead row versions, transaction logs, binary logs,
+SQLite free pages, and any backup or snapshot taken before the run. They are
+not visible through SQL, but they may be to someone holding the database
+files or backups. Before handing an in-place-sanitized database on, dump and
+restore it into a fresh database (or vacuum it and clear its logs), and do
+not pass on earlier backups. Copy mode does not have this problem: only
+sanitized values are ever written to the output.
+
+## Performance
+
+Measured with `scripts/loadtest.sh 1000000`: one million fabricated customers
+(14 columns, 12 of them replaced) and two million orders that repeat their
+customer's email and name, three million rows in all. One 8-core virtual
+machine, with each database server in Docker on the same machine.
+
+| | Copy | In place | Peak memory |
+| --- | --- | --- | --- |
+| CSV (customers only) | 13,300 rows/s | | 292 MB |
+| SQLite | 26,200 rows/s | 23,600 rows/s | 346 MB |
+| PostgreSQL 16 | 19,800 rows/s | 22,900 rows/s | 330 MB |
+| MariaDB 11 | 23,300 rows/s | 19,600 rows/s | 331 MB |
+| SQL Server 2022 | 20,900 rows/s | 18,600 rows/s | 329 MB |
+
+So a run of this shape takes roughly a minute per million rows. After every
+run the script checks that each order still carries its customer's email,
+that no original email is left, and that copy mode and in-place mode
+produced the same rows.
+
+What to expect on your own data:
+
+- **Time** is spent mostly on the replacements themselves, one core's worth.
+  Wide tables with many replaced columns are slower per row; tables that are
+  mostly `keep` are faster. That machine did not expose the CPU's SHA
+  instructions, so hardware that does should do better.
+- **Memory** grows with the number of distinct emails, usernames and
+  hostnames (about 300 bytes of process memory for each here), plus distinct
+  names and words.
+  Uniqueness of those is tracked for the whole run, and replacements that
+  were rebuilt from a name are remembered for other tables. Phone, SSN,
+  card, UUID and other number-like patterns keep nothing.
+- **In-place updates** are sent many rows at a time. If a server rejects
+  that form for a table (an unusual column type, say), the table is updated
+  one row per statement instead, which is around ten times slower; the
+  report says when this happened and why.
+- A **learning pass** reads every table that has both names and emails,
+  usernames or hostnames once before anything is written.
+
 ## Limits worth knowing
 
 - **Suggestions are not a guarantee.** Auto-detection uses column names and a
@@ -346,9 +519,8 @@ the program; they are not written to disk or into the exported config.
 - **Not copied** in copy mode: views, triggers, sequences' current values,
   and (outside SQLite to SQLite) constraints and indexes. In-place mode
   keeps all of them.
-- **Memory** grows with the number of distinct names, emails and similar
-  values, because uniqueness is tracked for the whole run. This has not been
-  measured on very large databases yet.
+- **Memory** grows with the number of distinct emails, usernames and names;
+  see [Performance](#performance). Tested to three million rows, not beyond.
 - **JSON keys containing `.`** or ending in `[]` cannot be addressed.
 
 ## Development

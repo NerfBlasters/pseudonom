@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
+	"github.com/NerfBlasters/pseudonom/internal/engine"
 	"github.com/NerfBlasters/pseudonom/internal/store"
 )
 
@@ -30,6 +31,7 @@ func env(m map[string]string) func(string) string {
 
 func write(t *testing.T, path, body string) {
 	t.Helper()
+	os.MkdirAll(filepath.Dir(path), 0o755)
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -721,5 +723,176 @@ func TestMatchForeignKeys(t *testing.T) {
 	}
 	if len(notes) != 3 {
 		t.Errorf("notes: %q", notes)
+	}
+}
+
+func TestWordlistsFromConfig(t *testing.T) {
+	dir := t.TempDir()
+	src, out := filepath.Join(dir, "in.csv"), filepath.Join(dir, "out.csv")
+	write(t, src, "first,last,email\nAlice,Johnson,alice.johnson@corp.example\nBobby,Smith,bsmith@corp.example\nCarol,Nguyen,carol@corp.example\n")
+	write(t, filepath.Join(dir, "lists", "given.txt"), "# five letters each\nzzaaa\nzzbbb\nzzccc\nzzddd\n")
+	cfgPath := filepath.Join(dir, "pseudonom.yaml")
+	write(t, cfgPath, "version: 1\nsource: {type: csv, path: "+src+"}\noutput: {type: csv, path: "+out+"}\nwordlists:\n  given: lists/given.txt\ntables:\n  - name: in\n    columns:\n      - {name: first, pattern: given_name}\n      - {name: last, pattern: family_name}\n      - {name: email, pattern: email}\n")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Run(context.Background(), cfg, Options{Getenv: env(map[string]string{"PSEUDONOM_KEY": "0123456789abcdef-lists"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Wordlists) != 1 || !strings.Contains(rep.Wordlists[0], "given: your own list of 4 words") {
+		t.Errorf("report: %v", rep.Wordlists)
+	}
+	b, _ := os.ReadFile(out)
+	rows := strings.Split(strings.TrimSpace(string(b)), "\n")[1:]
+	for _, r := range rows {
+		f := strings.Split(r, ",")
+		// Every first name is five letters, so each comes from the list, in
+		// the original's case, and the email is rebuilt from it.
+		if !strings.HasPrefix(f[0], "Zz") || len(f[0]) != 5 {
+			t.Errorf("first name %q is not from the custom list", f[0])
+		}
+		if strings.HasPrefix(f[1], "Zz") {
+			t.Errorf("last name %q came from the first-name list", f[1])
+		}
+	}
+	if !strings.HasPrefix(rows[0], "Zz") || !strings.Contains(rows[0], ","+strings.ToLower(strings.Split(rows[0], ",")[0])+".") {
+		t.Errorf("email does not follow the replacement name: %s", rows[0])
+	}
+
+	// A list the config names must exist and be well formed.
+	cfg.Wordlists["given"] = "lists/missing.txt"
+	if _, err := Run(context.Background(), cfg, Options{DryRun: true}); err == nil || !strings.Contains(err.Error(), "word list given") {
+		t.Errorf("a missing list file should stop the run: %v", err)
+	}
+	write(t, filepath.Join(dir, "lists", "bad.txt"), "ok\nnot ok!\n")
+	cfg.Wordlists["given"] = "lists/bad.txt"
+	if _, err := Run(context.Background(), cfg, Options{DryRun: true}); err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Errorf("a malformed list should stop the run: %v", err)
+	}
+	if _, err := config.Parse([]byte("version: 1\nsource: {type: csv}\noutput: {type: csv}\nwordlists: {places: x.txt}\ntables: [{name: t}]\n")); err == nil {
+		t.Error("a config must not be able to replace the places table")
+	}
+}
+
+func TestSampleMatchesRun(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "shop.sqlite")
+	shopDB(t, db)
+	out := filepath.Join(dir, "out.sqlite")
+	key := []byte("0123456789abcdef-sample")
+	ctx := context.Background()
+	src, err := store.OpenSource(ctx, store.Conn{Type: config.SQLite, Path: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	cfg := &config.Config{Version: 1, Source: config.Endpoint{Type: config.SQLite, Path: db}, Output: config.Endpoint{Type: config.SQLite, Path: out}}
+	tables, _ := src.Tables(ctx)
+	for _, name := range tables {
+		infos, err := Inspect(ctx, src, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Tables = append(cfg.Tables, SuggestTable(name, infos))
+	}
+	before := dump(t, db)
+	res, err := Sample(ctx, src, cfg, engine.New(key), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dump(t, db) != before {
+		t.Fatal("a sample run changed the source")
+	}
+	if res.Rows != MaxSampleRows || len(res.Tables) != len(cfg.Tables) {
+		t.Fatalf("rows %d, tables %d", res.Rows, len(res.Tables))
+	}
+	if _, err := Run(ctx, cfg, Options{Key: key}); err != nil {
+		t.Fatal(err)
+	}
+	outSrc, err := store.OpenSource(ctx, store.Conn{Type: config.SQLite, Path: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outSrc.Close()
+	changed := 0
+	for _, st := range res.Tables {
+		rows, err := outSrc.Sample(ctx, st.Name, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != len(st.After) || len(st.Before) != len(st.After) {
+			t.Fatalf("%s: sample has %d rows, run wrote %d", st.Name, len(st.After), len(rows))
+		}
+		// The sample covers whole tables here, so it must equal the run.
+		for i, row := range rows {
+			for j, v := range row {
+				want := cell(v)
+				got := st.After[i][j]
+				if (want == nil) != (got == nil) || (want != nil && *want != *got) {
+					t.Errorf("%s row %d %s: sample %v, run %v", st.Name, i, st.Columns[j], show(got), show(want))
+				}
+				b := st.Before[i][j]
+				if st.Patterns[j] == engine.Keep && show(b) != show(got) {
+					t.Errorf("%s.%s is kept but changed in the sample", st.Name, st.Columns[j])
+				}
+				if show(b) != show(got) {
+					changed++
+				}
+			}
+		}
+	}
+	if changed == 0 {
+		t.Error("the sample replaced nothing")
+	}
+}
+
+func show(c *string) string {
+	if c == nil {
+		return "<nil>"
+	}
+	return *c
+}
+
+// A sample must treat columns the config does not mention as the run would:
+// what a run leaves out must not appear in the sample's output either.
+func TestSampleHonoursUnknownColumnPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "p.csv")
+	write(t, path, "id,ssn\n1,078-05-1120\n2,219-09-9999\n")
+	ctx := context.Background()
+	src, err := store.OpenSource(ctx, store.Conn{Type: config.CSV, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	cfg := &config.Config{Version: 1, Tables: []config.Table{{Name: "p", Columns: cols("id", "keep")}}}
+	eng := engine.New([]byte("0123456789abcdef-policy"))
+
+	if _, err := Sample(ctx, src, cfg, eng, 10); err == nil || !strings.Contains(err.Error(), "ssn") {
+		t.Errorf("with the default policy the sample should fail as the run would: %v", err)
+	}
+	cfg.Options.OnUnknownColumn = "drop"
+	res, err := Sample(ctx, src, cfg, eng, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := res.Tables[0]
+	if st.Patterns[1] != Dropped || len(st.Dropped) != 1 || len(st.Unlisted) != 0 {
+		t.Fatalf("patterns %v dropped %v unlisted %v", st.Patterns, st.Dropped, st.Unlisted)
+	}
+	for i, row := range st.After {
+		if row[1] != nil {
+			t.Errorf("row %d: a dropped column has the value %q in the sample output", i, *row[1])
+		}
+		if row[0] == nil || *row[0] != *st.Before[i][0] {
+			t.Errorf("row %d: the kept column is wrong", i)
+		}
+	}
+	cfg.Options.OnUnknownColumn = "keep"
+	res, err = Sample(ctx, src, cfg, eng, 10)
+	if err != nil || len(res.Tables[0].Unlisted) != 1 || *res.Tables[0].After[0][1] != "078-05-1120" {
+		t.Errorf("keep: %v %+v", err, res)
 	}
 }

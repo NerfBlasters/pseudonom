@@ -12,6 +12,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
+	"math/bits"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -27,28 +29,64 @@ import (
 // one-character value); the collision is then accepted and counted.
 const maxAttempts = 48
 
-type claim [12]byte
+// claim identifies a value in the engine's tables by a 64-bit keyed hash
+// (SipHash) rather than by the value itself. With ten million values the
+// chance that any two share a hash by accident is about three in a million;
+// if it happens, one value gets its second-choice replacement or, at worst,
+// shares one. It cannot be made to happen without the key.
+type claim = uint64
 
 // Engine is a keyed, deterministic value mapper. It is safe for concurrent use.
 type Engine struct {
-	key []byte
+	key   []byte
+	lists *data.Lists
+	macs  sync.Pool
+	fpe   fpeKeys
 
 	mu     sync.Mutex
 	owners map[string]map[claim]claim
+	salt   [4]uint64 // keys the hashes behind claims: two for digest, two for check
 	subs   map[string]*Engine
-	memo   map[string]map[claim]string
+	memo   map[string]*memoTable
+	names  map[string]string // see nameToken
 
 	// Collisions counts values for which no unclaimed output was found.
 	Collisions int64
 }
 
 // New returns an engine for the given secret key.
-func New(key []byte) *Engine {
-	return &Engine{key: append([]byte(nil), key...), owners: map[string]map[claim]claim{}}
+func New(key []byte) *Engine { return NewWithLists(key, nil) }
+
+// NewWithLists returns an engine that draws its replacement words from lists
+// rather than the built-in ones. The lists are part of the mapping: the same
+// key with different lists gives different replacements.
+func NewWithLists(key []byte, lists *data.Lists) *Engine {
+	if lists == nil {
+		lists = data.DefaultLists()
+	}
+	e := &Engine{key: append([]byte(nil), key...), lists: lists, owners: map[string]map[claim]claim{}}
+	s := e.seed("claims", "", 0)
+	for i := range e.salt {
+		e.salt[i] = binary.LittleEndian.Uint64(s[8*i:])
+	}
+	return e
+}
+
+// keyed returns a keyed HMAC ready for writing. Keying one costs two hash
+// blocks, as much as the message itself usually does, so they are reused:
+// after its first Reset an HMAC restores its keyed state without hashing.
+// Hand it back with e.macs.Put when done.
+func (e *Engine) keyed() hash.Hash {
+	if m, ok := e.macs.Get().(hash.Hash); ok {
+		m.Reset()
+		return m
+	}
+	return hmac.New(sha256.New, e.key)
 }
 
 func (e *Engine) seed(ns, input string, attempt int) [32]byte {
-	m := hmac.New(sha256.New, e.key)
+	m := e.keyed()
+	defer e.macs.Put(m)
 	var n [8]byte
 	binary.BigEndian.PutUint64(n[:], uint64(attempt))
 	m.Write([]byte(ns))
@@ -57,7 +95,7 @@ func (e *Engine) seed(ns, input string, attempt int) [32]byte {
 	m.Write([]byte{0})
 	m.Write(n[:])
 	var out [32]byte
-	copy(out[:], m.Sum(nil))
+	m.Sum(out[:0])
 	return out
 }
 
@@ -65,11 +103,97 @@ func (e *Engine) rng(ns, input string, attempt int) *rand.Rand {
 	return rand.New(rand.NewChaCha8(e.seed(ns, input, attempt)))
 }
 
-func digest(s string) claim {
-	h := sha256.Sum256([]byte(s))
-	var c claim
-	copy(c[:], h[:])
-	return c
+// digest hashes a value for the claim tables. The hash is keyed with the
+// secret key, so it is the same from run to run, and nobody who lacks the
+// key can construct two values that share one.
+func (e *Engine) digest(s string) claim { return siphash(e.salt[0], e.salt[1], s) }
+
+// check is a second, independently keyed hash of a value; see memoTable.
+func (e *Engine) check(s string) uint64 { return siphash(e.salt[2], e.salt[3], s) }
+
+// siphash is SipHash-2-4, a keyed pseudo-random function made for hashing
+// short inputs. Unlike a plain fast hash, its collisions cannot be found
+// without the key.
+func siphash(k0, k1 uint64, s string) uint64 {
+	v0, v1, v2, v3 := k0^0x736f6d6570736575, k1^0x646f72616e646f6d, k0^0x6c7967656e657261, k1^0x7465646279746573
+	round := func() {
+		v0 += v1
+		v1 = bits.RotateLeft64(v1, 13)
+		v1 ^= v0
+		v0 = bits.RotateLeft64(v0, 32)
+		v2 += v3
+		v3 = bits.RotateLeft64(v3, 16)
+		v3 ^= v2
+		v0 += v3
+		v3 = bits.RotateLeft64(v3, 21)
+		v3 ^= v0
+		v2 += v1
+		v1 = bits.RotateLeft64(v1, 17)
+		v1 ^= v2
+		v2 = bits.RotateLeft64(v2, 32)
+	}
+	n := len(s)
+	for len(s) >= 8 {
+		m := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		v3 ^= m
+		round()
+		round()
+		v0 ^= m
+		s = s[8:]
+	}
+	m := uint64(n) << 56
+	for i := 0; i < len(s); i++ {
+		m |= uint64(s[i]) << (8 * i)
+	}
+	v3 ^= m
+	round()
+	round()
+	v0 ^= m
+	v2 ^= 0xff
+	round()
+	round()
+	round()
+	round()
+	return v0 ^ v1 ^ v2 ^ v3
+}
+
+// memoTable remembers a string per value in little space: the strings sit
+// end to end in large blocks, and a map from the value's hash holds where
+// each one starts together with 24 further hash bits to tell values apart.
+type memoTable struct {
+	at     map[uint64]uint64 // hash -> block<<44 | offset<<24 | check
+	blocks [][]byte
+}
+
+const memoBlock = 1 << 20
+
+func (m *memoTable) get(h, check uint64) (string, bool) {
+	ref, ok := m.at[h]
+	if !ok || ref&0xffffff != check&0xffffff {
+		return "", false
+	}
+	b := m.blocks[ref>>44][(ref>>24)&(memoBlock-1):]
+	n, w := binary.Uvarint(b)
+	return string(b[w : w+int(n)]), true
+}
+
+func (m *memoTable) put(h, check uint64, v string) {
+	if _, dup := m.at[h]; dup {
+		return
+	}
+	need := binary.MaxVarintLen32 + len(v)
+	if need > memoBlock {
+		return // absurdly long; simply not remembered
+	}
+	if len(m.blocks) == 0 || len(m.blocks[len(m.blocks)-1])+need > memoBlock {
+		m.blocks = append(m.blocks, make([]byte, 0, memoBlock))
+	}
+	last := len(m.blocks) - 1
+	off := len(m.blocks[last])
+	m.blocks[last] = binary.AppendUvarint(m.blocks[last], uint64(len(v)))
+	m.blocks[last] = append(m.blocks[last], v...)
+	m.at[h] = uint64(last)<<44 | uint64(off)<<24 | check&0xffffff
 }
 
 // pick derives a value from the input with no uniqueness guarantee. Use it
@@ -83,7 +207,7 @@ func (e *Engine) pick(ns, input string, gen func(r *rand.Rand) string) string {
 // called with increasing attempt numbers until it yields an unclaimed value
 // that also differs from the input.
 func (e *Engine) mapInjective(ns, input string, gen func(r *rand.Rand, attempt int) string) string {
-	in := digest(input)
+	in := e.digest(input)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	owned := e.owners[ns]
@@ -101,7 +225,7 @@ func (e *Engine) mapInjective(ns, input string, gen func(r *rand.Rand, attempt i
 		if strings.EqualFold(out, input) {
 			continue
 		}
-		k := digest(strings.ToLower(out))
+		k := e.digest(strings.ToLower(out))
 		owner, taken := owned[k]
 		if !taken {
 			owned[k] = in
@@ -234,12 +358,62 @@ func synthWord(r *rand.Rand, n int) string {
 	return string(b)
 }
 
+// wantChoices is how many candidates a word length should offer. A length
+// with fewer real words is topped up with pairs of shorter words joined
+// together ("annmarie", "oakridge"), so that values of an unusual length
+// still get readable, distinct replacements instead of made-up letters.
+const wantChoices = 75
+
+// minPart is the shortest word used as half of a joined pair.
+const minPart = 3
+
+// pairWord joins two pool words whose lengths add up to n. Every way of
+// splitting n is weighted by the number of pairs it offers. It returns ""
+// when no split has words on both sides.
+func pairWord(r *rand.Rand, pool *data.Pool, n int) string {
+	total := 0
+	for k := minPart; k <= n-minPart; k++ {
+		total += len(pool.ByLen[k]) * len(pool.ByLen[n-k])
+	}
+	if total == 0 {
+		return ""
+	}
+	x := r.IntN(total)
+	for k := minPart; k <= n-minPart; k++ {
+		a, b := pool.ByLen[k], pool.ByLen[n-k]
+		if c := len(a) * len(b); x < c {
+			return a[x/len(b)] + b[x%len(b)]
+		} else {
+			x -= c
+		}
+	}
+	return ""
+}
+
 // poolWord returns a pool word with exactly n letters. Early attempts draw
 // from the pool; later ones synthesize, so the search always terminates with
-// a fresh candidate even after the pool's bucket for that length is used up.
+// a fresh candidate even after the pool's choices for that length are used
+// up. Where the pool has fewer than wantChoices words of the length, real
+// words are drawn in proportion to how many there are and joined pairs make
+// up the rest.
 func poolWord(r *rand.Rand, pool *data.Pool, n, attempt int) string {
-	if bucket := pool.ByLen[n]; len(bucket) > 0 && attempt < 4 {
-		return bucket[r.IntN(len(bucket))]
+	bucket := pool.ByLen[n]
+	if len(bucket) >= wantChoices {
+		if attempt < 4 {
+			return bucket[r.IntN(len(bucket))]
+		}
+		return synthWord(r, n)
+	}
+	if attempt < 20 {
+		if len(bucket) > 0 && r.IntN(wantChoices) < len(bucket) {
+			return bucket[r.IntN(len(bucket))]
+		}
+		if w := pairWord(r, pool, n); w != "" {
+			return w
+		}
+		if len(bucket) > 0 {
+			return bucket[r.IntN(len(bucket))]
+		}
 	}
 	return synthWord(r, n)
 }
@@ -322,16 +496,80 @@ func isLatin(s string) bool {
 	return true
 }
 
-// carryAccents re-introduces non-ASCII letters at the positions where the
-// source had them, so a sanitized "José" still exercises multi-byte handling.
-func carryAccents(r *rand.Rand, src, alias string) string {
+// carryAccents puts the accented letters of src into alias, so that a
+// replacement exercises the same characters as the value it stands for.
+// Each accented letter goes where the alias has its plain form (the í of
+// "María" onto an i); failing that it takes the place of the nearest letter
+// of the same kind, vowel for vowel and consonant for consonant. Either way
+// the very same character appears in the result, in the alias's case.
+func carryAccents(src, alias string) string {
 	s, a := []rune(src), []rune(alias)
-	for i := range a {
-		if i < len(s) && s[i] >= 0x80 && unicode.IsLetter(s[i]) {
-			a[i] = scrambleRune(r, s[i])
+	used := make([]bool, len(a))
+	nearest := func(i int, ok func(rune) bool) int {
+		best := -1
+		for j, c := range a {
+			if used[j] || c >= 0x80 || !unicode.IsLetter(c) || !ok(unicode.ToLower(c)) {
+				continue
+			}
+			if d, bd := abs(j-i), abs(best-i); best < 0 || d < bd {
+				best = j
+			}
 		}
+		return best
+	}
+	for i, c := range s {
+		if c < 0x80 || !unicode.IsLetter(c) {
+			continue
+		}
+		base, known := accentFold[unicode.ToLower(c)]
+		j := -1
+		if known {
+			j = nearest(i, func(x rune) bool { return x == base })
+			if j < 0 {
+				v := strings.ContainsRune(vowels, base)
+				j = nearest(i, func(x rune) bool { return strings.ContainsRune(vowels, x) == v })
+			}
+		}
+		if j < 0 {
+			j = nearest(i, func(rune) bool { return true })
+		}
+		if j < 0 {
+			continue
+		}
+		if unicode.IsUpper(a[j]) {
+			a[j] = unicode.ToUpper(c)
+		} else {
+			a[j] = unicode.ToLower(c)
+		}
+		used[j] = true
 	}
 	return string(a)
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// foldsToASCII reports whether s is Latin text whose accents all have a
+// plain form, so that it can be replaced by a list word and re-accented.
+func foldsToASCII(s string) bool { return isLatin(s) && isASCII(fold(s)) }
+
+// styled re-cases alias like src and carries src's accented letters over.
+// If that would rebuild src itself (the alias differed from it only where
+// an accent landed) the accents are left off instead: a replacement must
+// never be the value it replaces.
+func styled(src, alias string) string {
+	out := styleLike(src, alias)
+	if isASCII(src) {
+		return out
+	}
+	if acc := carryAccents(src, out); !strings.EqualFold(acc, src) {
+		return acc
+	}
+	return out
 }
 
 // token is a run of letters, a run of digits, or a run of anything else.

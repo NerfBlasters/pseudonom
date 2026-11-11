@@ -42,7 +42,11 @@ type Pool struct {
 	set   map[string]struct{}
 }
 
-func newPool(words []string) *Pool {
+// newPool indexes words. known are further words that Has should recognize
+// without their being offered as replacements: when a list is replaced by a
+// short one of your own, the built-in words still count as names when values
+// are being told apart.
+func newPool(words []string, known ...string) *Pool {
 	p := &Pool{ByLen: map[int][]string{}, set: map[string]struct{}{}}
 	for _, w := range words {
 		if w == "" {
@@ -54,6 +58,9 @@ func newPool(words []string) *Pool {
 		p.set[w] = struct{}{}
 		p.All = append(p.All, w)
 		p.ByLen[len(w)] = append(p.ByLen[len(w)], w)
+	}
+	for _, w := range known {
+		p.set[w] = struct{}{}
 	}
 	return p
 }
@@ -79,7 +86,10 @@ var (
 )
 
 func compounds() []string {
-	adj, noun := lines(adjectivesRaw), lines(nounsRaw)
+	return compound(lines(adjectivesRaw), lines(nounsRaw))
+}
+
+func compound(adj, noun []string) []string {
 	out := make([]string, 0, len(adj)*len(noun)+len(noun))
 	out = append(out, noun...)
 	for _, a := range adj {

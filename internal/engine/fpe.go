@@ -1,11 +1,12 @@
 package engine
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"math/big"
 	"strings"
+	"sync"
 )
 
 // Format-preserving permutation.
@@ -20,18 +21,78 @@ import (
 
 const feistelRounds = 8
 
-func (e *Engine) roundValue(ns string, round int, half *big.Int, mod *big.Int) *big.Int {
+// fpeKeys are what the round function is keyed with: two AES-256 keys
+// derived from the engine key, and a cache of per-namespace tweaks.
+type fpeKeys struct {
+	once   sync.Once
+	mac    cipher.Block // chains the input
+	expand cipher.Block // stretches the result to the length needed
+	mu     sync.Mutex
+	tweaks map[string][16]byte
+}
+
+func (e *Engine) fpeInit() {
+	e.fpe.once.Do(func() {
+		k1, k2 := e.seed("fpe-mac", "", 0), e.seed("fpe-expand", "", 0)
+		e.fpe.mac, _ = aes.NewCipher(k1[:])
+		e.fpe.expand, _ = aes.NewCipher(k2[:])
+		e.fpe.tweaks = map[string][16]byte{}
+	})
+}
+
+// tweak is a 128-bit value standing for the namespace, so that the same
+// digits are permuted differently in different namespaces.
+func (e *Engine) tweak(ns string) [16]byte {
+	e.fpeInit()
+	e.fpe.mu.Lock()
+	t, ok := e.fpe.tweaks[ns]
+	e.fpe.mu.Unlock()
+	if ok {
+		return t
+	}
+	full := e.seed("fpe-tweak", ns, 0)
+	copy(t[:], full[:16])
+	e.fpe.mu.Lock()
+	if len(e.fpe.tweaks) >= 65536 {
+		e.fpe.tweaks = map[string][16]byte{}
+	}
+	e.fpe.tweaks[ns] = t
+	e.fpe.mu.Unlock()
+	return t
+}
+
+// roundValue is the Feistel round function: a keyed pseudo-random value in
+// [0, mod) that depends on the namespace, the round and the other half.
+//
+// It is AES-CBC-MAC over the half, with the round number and the half's
+// length in the first block (which makes the encoding prefix-free, as
+// CBC-MAC needs), started from the namespace's tweak. The result is then
+// stretched with a second key to eight bytes more than the modulus, so that
+// reducing it leaves no noticeable bias. HMAC-SHA-256 would do the same job
+// at many times the cost, and this runs eight times for every value.
+func (e *Engine) roundValue(t [16]byte, round int, half *big.Int, mod *big.Int) *big.Int {
+	in := half.Bytes()
+	x := t
+	x[0] ^= byte(round)
+	x[1] ^= byte(len(in))
+	x[2] ^= byte(len(in) >> 8)
+	x[3] ^= byte(len(in) >> 16)
+	e.fpe.mac.Encrypt(x[:], x[:])
+	for len(in) > 0 {
+		n := min(16, len(in))
+		for i := 0; i < n; i++ {
+			x[i] ^= in[i]
+		}
+		e.fpe.mac.Encrypt(x[:], x[:])
+		in = in[n:]
+	}
 	need := len(mod.Bytes()) + 8
-	var stream []byte
-	for block := 0; len(stream) < need; block++ {
-		m := hmac.New(sha256.New, e.key)
-		var n [8]byte
-		binary.BigEndian.PutUint32(n[:4], uint32(round))
-		binary.BigEndian.PutUint32(n[4:], uint32(block))
-		m.Write([]byte("fpe\x00" + ns + "\x00"))
-		m.Write(n[:])
-		m.Write(half.Bytes())
-		stream = m.Sum(stream)
+	stream := make([]byte, 0, need+16)
+	for block := uint64(0); len(stream) < need; block++ {
+		y := x
+		binary.LittleEndian.PutUint64(y[8:], binary.LittleEndian.Uint64(y[8:])^block)
+		e.fpe.expand.Encrypt(y[:], y[:])
+		stream = append(stream, y[:]...)
 	}
 	v := new(big.Int).SetBytes(stream[:need])
 	return v.Mod(v, mod)
@@ -49,7 +110,7 @@ func (e *Engine) permute(ns string, radices, vals []int) []int {
 	for _, r := range radices {
 		shape.WriteByte(byte(r))
 	}
-	tweak := shape.String()
+	tweak := e.tweak(shape.String())
 	if len(vals) == 1 {
 		// One position: a keyed shift that never maps a value to itself.
 		r := radices[0]
@@ -72,11 +133,34 @@ func (e *Engine) permute(ns string, radices, vals []int) []int {
 	}
 	left, modL := pack(0, mid)
 	right, modR := pack(mid, len(vals))
+	one := big.NewInt(1)
+	if modL.Cmp(one) == 0 && modR.Cmp(one) == 0 {
+		return append(out[:0], vals...) // a space of one value
+	}
+	// A Feistel network is a permutation, and a permutation may map a value
+	// to itself: about one value in every space would come out unchanged.
+	// So the network is not used directly. The value is encrypted, moved on
+	// by one (wrapping round the whole space), and decrypted again. That is
+	// still a permutation, and since every value moves to its successor in
+	// the encrypted order, none can stay where it is.
 	for round := 0; round < feistelRounds; round++ {
 		if round%2 == 0 {
 			left.Add(left, e.roundValue(tweak, round, right, modL)).Mod(left, modL)
 		} else {
 			right.Add(right, e.roundValue(tweak, round, left, modR)).Mod(right, modR)
+		}
+	}
+	if right.Add(right, one).Cmp(modR) == 0 {
+		right.SetInt64(0)
+		if left.Add(left, one).Cmp(modL) == 0 {
+			left.SetInt64(0)
+		}
+	}
+	for round := feistelRounds - 1; round >= 0; round-- {
+		if round%2 == 0 {
+			left.Sub(left, e.roundValue(tweak, round, right, modL)).Mod(left, modL)
+		} else {
+			right.Sub(right, e.roundValue(tweak, round, left, modR)).Mod(right, modR)
 		}
 	}
 	unpack := func(v *big.Int, lo, hi int) {

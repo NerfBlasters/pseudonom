@@ -27,7 +27,18 @@ type Target struct {
 	// into; see Begin.
 	work    *sql.Tx
 	workOps int
+	// rowByRow marks tables whose columns the multi-row form of Update
+	// could not handle; see Update.
+	rowByRow map[string]string
+	types    map[string]map[string]string // see pgTypes
+	// jsonDecls caches mssqlDecls per table; a nil entry means the lookup
+	// failed.
+	jsonDecls map[string]map[string]string
 }
+
+// RowByRow returns the tables that had to be updated one row per statement,
+// each with the error that ruled out the faster form.
+func (t *Target) RowByRow() map[string]string { return t.rowByRow }
 
 // OpenTarget opens a database for an in-place run.
 func OpenTarget(ctx context.Context, c Conn) (*Target, error) {
@@ -131,21 +142,24 @@ func (t *Target) ReadBatch(ctx context.Context, table string, cols []Column, key
 			where.WriteByte('(')
 			for j := 0; j < i; j++ {
 				args = append(args, after[j])
-				fmt.Fprintf(&where, "%s = %s AND ", t.d.quote(keys[j]), t.d.placeholder(len(args)))
+				fmt.Fprintf(&where, "src.%s = %s AND ", t.d.quote(keys[j]), t.d.placeholder(len(args)))
 			}
 			args = append(args, after[i])
-			fmt.Fprintf(&where, "%s > %s)", t.d.quote(keys[i]), t.d.placeholder(len(args)))
+			fmt.Fprintf(&where, "src.%s > %s)", t.d.quote(keys[i]), t.d.placeholder(len(args)))
 		}
 	}
 	order := make([]string, len(keys))
 	for i, k := range keys {
-		order[i] = t.d.quote(k)
+		// Qualified, so that it names the table's indexed column and not a
+		// selected expression of the same name: SQLite would otherwise sort
+		// the whole table again for every batch.
+		order[i] = "src." + t.d.quote(k)
 	}
 	head, tail := "SELECT ", fmt.Sprintf(" LIMIT %d", n)
 	if t.d.kind == config.MSSQL {
 		head, tail = fmt.Sprintf("SELECT TOP %d ", n), ""
 	}
-	q := head + strings.Join(list, ", ") + " FROM " + t.d.table(table) + where.String() + " ORDER BY " + strings.Join(order, ", ") + tail
+	q := head + strings.Join(list, ", ") + " FROM " + t.d.table(table) + " AS src" + where.String() + " ORDER BY " + strings.Join(order, ", ") + tail
 	rows, err := t.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, t.conn.redact(err)
@@ -230,10 +244,311 @@ func isUniqueViolation(err error) bool {
 // Update writes a batch of changes in one transaction. taken is true, and
 // nothing is written, when some new value is still held by another row:
 // the caller then applies the batch row by row with UpdateOne.
+//
+// On a server a statement per row means a network round trip per row, which
+// is what a run then spends nearly all its time on. So the batch is first
+// tried as a few statements that each update many rows by joining the table
+// to a list of values. That form depends on the server working out the
+// values' types, which it cannot do for every column type; when it fails the
+// table is written row by row from then on, as before.
 func (t *Target) Update(ctx context.Context, table string, set []Column, keys []string, changes []Change) (taken bool, err error) {
 	if len(changes) == 0 {
 		return false, nil
 	}
+	if _, slow := t.rowByRow[table]; t.d.kind != config.SQLite && !slow {
+		err := t.updateSet(ctx, table, set, keys, changes)
+		if err == nil {
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if isUniqueViolation(err) {
+			return true, nil
+		}
+		if t.rowByRow == nil {
+			t.rowByRow = map[string]string{}
+		}
+		t.rowByRow[table] = t.conn.redact(err).Error()
+	}
+	return t.updateRows(ctx, table, set, keys, changes)
+}
+
+// updateSetSQL builds one statement that updates rows rows. Its arguments
+// are, for each row, the key values followed by the new values.
+//
+// types is for PostgreSQL only: the type of each key and then each set
+// column, as the server spells it.
+func (t *Target) updateSetSQL(table string, set []Column, keys []string, types []string, rows int) string {
+	var q strings.Builder
+	name := t.d.table(table)
+	p := 0
+	tuple := func(open, close string, alias bool) {
+		q.WriteString(open)
+		for i := 0; i < len(keys)+len(set); i++ {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			p++
+			q.WriteString(t.d.placeholder(p))
+			if alias {
+				q.WriteString(" AS " + valueAlias(i, len(keys)))
+			}
+		}
+		q.WriteString(close)
+	}
+	assign := func(prefix string) {
+		for i, c := range set {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteString(prefix + t.d.quote(c.Name) + " = v." + valueAlias(len(keys)+i, len(keys)))
+		}
+	}
+	on := func() {
+		for i, k := range keys {
+			if i > 0 {
+				q.WriteString(" AND ")
+			}
+			q.WriteString("t." + t.d.quote(k) + " = v." + valueAlias(i, len(keys)))
+		}
+	}
+	switch t.d.kind {
+	case config.Postgres:
+		// A bare parameter in a VALUES list is taken to be text, so each is
+		// cast to the type of the column it is for.
+		q.WriteString("UPDATE " + name + " AS t SET ")
+		assign("")
+		q.WriteString(" FROM (VALUES ")
+		for r := 0; r < rows; r++ {
+			if r > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteString("(")
+			for i := 0; i < len(keys)+len(set); i++ {
+				if i > 0 {
+					q.WriteString(", ")
+				}
+				p++
+				q.WriteString(t.d.placeholder(p) + "::" + types[i])
+			}
+			q.WriteString(")")
+		}
+		q.WriteString(") AS v(")
+		for i := 0; i < len(keys)+len(set); i++ {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteString(valueAlias(i, len(keys)))
+		}
+		q.WriteString(") WHERE ")
+		on()
+	case config.MySQL:
+		q.WriteString("UPDATE " + name + " AS t JOIN (")
+		for r := 0; r < rows; r++ {
+			if r > 0 {
+				q.WriteString(" UNION ALL ")
+			}
+			tuple("SELECT ", "", r == 0)
+		}
+		q.WriteString(") AS v ON ")
+		on()
+		q.WriteString(" SET ")
+		assign("t.")
+	case config.MSSQL:
+		q.WriteString("UPDATE t SET ")
+		assign("")
+		q.WriteString(" FROM " + name + " AS t JOIN (VALUES ")
+		for r := 0; r < rows; r++ {
+			if r > 0 {
+				q.WriteString(", ")
+			}
+			tuple("(", ")", false)
+		}
+		q.WriteString(") AS v(")
+		for i := 0; i < len(keys)+len(set); i++ {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteString(valueAlias(i, len(keys)))
+		}
+		q.WriteString(") ON ")
+		on()
+	}
+	return q.String()
+}
+
+// pgTypes returns the type of every column of a table, ready to cast to.
+//
+// It is the bare type, with no length or precision: casting to "varchar(4)"
+// would quietly cut a longer value down to four characters, where assigning
+// a plain varchar to that column fails as it should. Types whose bare name
+// means a length of one ("bit") are left out, which sends the table down
+// the row-by-row path.
+func (t *Target) pgTypes(ctx context.Context, table string) (map[string]string, error) {
+	if m, ok := t.types[table]; ok {
+		return m, nil
+	}
+	rows, err := t.db.QueryContext(ctx, `SELECT a.attname,
+			CASE WHEN ty.typname IN ('bit') THEN ''
+			     ELSE quote_ident(n.nspname) || '.' || quote_ident(ty.typname) END
+		FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_namespace n ON n.oid = ty.typnamespace
+		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`, t.d.table(table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := map[string]string{}
+	for rows.Next() {
+		var name, ty string
+		if err := rows.Scan(&name, &ty); err != nil {
+			return nil, err
+		}
+		m[name] = ty
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if t.types == nil {
+		t.types = map[string]map[string]string{}
+	}
+	t.types[table] = m
+	return m, nil
+}
+
+// valueAlias names the i-th column of the value list: keys first.
+func valueAlias(i, keys int) string {
+	if i < keys {
+		return fmt.Sprintf("pk%d", i)
+	}
+	return fmt.Sprintf("nv%d", i-keys)
+}
+
+// updateSet applies the changes with many rows per statement, in one
+// transaction. Any error leaves nothing written.
+func (t *Target) updateSet(ctx context.Context, table string, set []Column, keys []string, changes []Change) error {
+	per := t.d.maxParams / (len(set) + len(keys))
+	if per > 500 {
+		per = 500
+	}
+	if per < 2 {
+		return fmt.Errorf("too many columns for a multi-row update")
+	}
+	var types []string
+	if t.d.kind == config.Postgres {
+		byName, err := t.pgTypes(ctx, table)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			types = append(types, byName[k])
+		}
+		for _, c := range set {
+			types = append(types, byName[c.Name])
+		}
+		for _, ty := range types {
+			if ty == "" {
+				return fmt.Errorf("a column of %s has a type the multi-row form does not cover", table)
+			}
+		}
+	}
+	if t.d.kind == config.MSSQL {
+		if err := t.updateJSON(ctx, table, set, keys, changes); err == nil || isUniqueViolation(err) {
+			return err
+		}
+		// Otherwise try the parameterized form below.
+	}
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	args := make([]any, 0, per*(len(set)+len(keys)))
+	for start := 0; start < len(changes); start += per {
+		chunk := changes[start:min(start+per, len(changes))]
+		args = args[:0]
+		for _, ch := range chunk {
+			args = append(args, ch.Key...)
+			args = append(args, t.updateArgs(set, ch)[:len(ch.Values)]...)
+		}
+		res, err := tx.ExecContext(ctx, t.updateSetSQL(table, set, keys, types, len(chunk)), args...)
+		if err != nil {
+			return err
+		}
+		// MySQL counts changed rows, the others matched ones; either way
+		// more than were asked for means the key is not unique.
+		if n, err := res.RowsAffected(); err == nil && n > int64(len(chunk)) {
+			return fmt.Errorf("an update meant for %d rows of %s matched %d; the key does not identify rows uniquely", len(chunk), table, n)
+		}
+	}
+	return tx.Commit()
+}
+
+// updateJSON is updateSet for SQL Server with the rows sent as one JSON
+// parameter; see mssql_json.go.
+func (t *Target) updateJSON(ctx context.Context, table string, set []Column, keys []string, changes []Change) error {
+	if _, tried := t.jsonDecls[table]; !tried {
+		if t.jsonDecls == nil {
+			t.jsonDecls = map[string]map[string]string{}
+		}
+		byName, err := mssqlDecls(ctx, t.db, t.d.table(table))
+		if err != nil {
+			byName = nil
+		}
+		t.jsonDecls[table] = byName
+	}
+	byName := t.jsonDecls[table]
+	width := len(keys) + len(set)
+	aliases, decls := make([]string, width), make([]string, width)
+	var assign, on []string
+	for i := 0; i < width; i++ {
+		name := ""
+		aliases[i] = valueAlias(i, len(keys))
+		if i < len(keys) {
+			name = keys[i]
+			on = append(on, "t."+t.d.quote(name)+" = v."+aliases[i])
+		} else {
+			name = set[i-len(keys)].Name
+			assign = append(assign, t.d.quote(name)+" = v."+aliases[i])
+		}
+		if decls[i] = byName[name]; decls[i] == "" {
+			return fmt.Errorf("column %s has a type the JSON form does not cover", name)
+		}
+		if i >= len(keys) {
+			// A new value is read at full width, so that one too long for
+			// its column is refused on assignment rather than cut short
+			// here. Keys are the table's own values and keep their exact
+			// type, which lets the join use the key's index.
+			decls[i] = wideDecl(decls[i])
+		}
+	}
+	vals := make([]any, 0, len(changes)*width)
+	for _, ch := range changes {
+		vals = append(vals, ch.Key...)
+		vals = append(vals, ch.Values...)
+	}
+	doc, err := jsonRows(vals, width, decls)
+	if err != nil {
+		return err
+	}
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE t SET "+strings.Join(assign, ", ")+" FROM "+t.d.table(table)+" AS t JOIN "+
+		openJSON(aliases, decls)+" AS v ON "+strings.Join(on, " AND "), doc)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n > int64(len(changes)) {
+		return fmt.Errorf("an update meant for %d rows of %s matched %d; the key does not identify rows uniquely", len(changes), table, n)
+	}
+	return tx.Commit()
+}
+
+// updateRows applies the changes one statement per row, in one transaction.
+func (t *Target) updateRows(ctx context.Context, table string, set []Column, keys []string, changes []Change) (taken bool, err error) {
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, t.conn.redact(err)
