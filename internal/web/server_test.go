@@ -265,3 +265,74 @@ func TestForeignKeysAreReported(t *testing.T) {
 		t.Errorf("csv foreign keys: %#v", res["foreign_keys"])
 	}
 }
+
+func TestBrowse(t *testing.T) {
+	base, token := start(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, d := range []string{".xdr-cli/sessions", "data", "datasets"} {
+		os.MkdirAll(filepath.Join(home, d), 0o755)
+	}
+	for _, f := range []string{".xdr-cli/state.db", ".xdr-cli/notes.txt", ".xdr-cli/.secret.csv", "data/customers.csv", "data/readme.md", ".hidden.json"} {
+		os.WriteFile(filepath.Join(home, f), []byte("x"), 0o600)
+	}
+	list := func(path string, hidden bool) (string, map[string]any) {
+		u := base + "/api/browse?path=" + url.QueryEscape(path)
+		if hidden {
+			u += "&hidden=1"
+		}
+		code, res := call(t, "GET", u, token, nil, nil)
+		if code != 200 {
+			return "error: " + fmt.Sprint(res["error"]), res
+		}
+		var names []string
+		for _, e := range res["entries"].([]any) {
+			names = append(names, e.(map[string]any)["name"].(string))
+		}
+		return strings.Join(names, " "), res
+	}
+	for _, tc := range []struct {
+		path   string
+		hidden bool
+		want   string
+	}{
+		{home, false, "data datasets"},
+		{home, true, ".xdr-cli data datasets .hidden.json"},
+		{"~", false, "data datasets"},                         // ~ is the home folder
+		{"~/.xdr-cli/", false, "sessions notes.txt state.db"}, // a hidden folder can be entered by name
+		{"~/.xdr-cli", true, "sessions .secret.csv notes.txt state.db"},
+		{"~/da", false, "data datasets"}, // unfinished name
+		{"~/DATAS", false, "datasets"},   // case does not matter
+		{"~/.x", false, ".xdr-cli"},      // typing the dot is asking for hidden names
+		{"~/.xdr-cli/st", false, "state.db"},
+		{"~/data/customers.csv", false, "customers.csv"}, // a complete file path lists that file
+		{"~/zzz", false, ""},
+	} {
+		if got, _ := list(tc.path, tc.hidden); got != tc.want {
+			t.Errorf("browse(%q, hidden=%v) = %q, want %q", tc.path, tc.hidden, got, tc.want)
+		}
+	}
+	_, res := list(home, false)
+	if res["hidden"] != float64(2) || res["dir"] != home {
+		t.Errorf("hidden count %v, dir %v", res["hidden"], res["dir"])
+	}
+	if _, res := list("~/da", false); res["prefix"] != "da" || res["dir"] != home {
+		t.Errorf("unfinished path: prefix %v, dir %v", res["prefix"], res["dir"])
+	}
+	for _, missing := range []string{"~/nope/", "~/nope/deeper"} {
+		if got, _ := list(missing, false); !strings.HasPrefix(got, "error: there is no folder") {
+			t.Errorf("browse(%q) = %q", missing, got)
+		}
+	}
+
+	// Connecting accepts ~ and hands back the full path.
+	os.WriteFile(filepath.Join(home, "data/customers.csv"), []byte("a\n1\n"), 0o600)
+	code, res := call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": "~/data/customers.csv"}, nil)
+	if code != 200 || res["path"] != filepath.Join(home, "data/customers.csv") {
+		t.Errorf("connect with ~: %d %v", code, res)
+	}
+	code, res = call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": "~/data"}, nil)
+	if code == 200 || !strings.Contains(fmt.Sprint(res["error"]), "is a folder") {
+		t.Errorf("connect to a folder: %d %v", code, res)
+	}
+}

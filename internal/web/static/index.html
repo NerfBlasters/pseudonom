@@ -79,7 +79,12 @@ td.name small { color: var(--muted); }
 .picker div { padding: 5px 10px; cursor: pointer; }
 .picker div:hover { background: var(--soft); }
 .picker .dir { font-weight: 600; }
-.picker .here { background: var(--code); cursor: default; font: 12px ui-monospace, monospace; }
+.picker .here { background: var(--code); cursor: default; font: 12px ui-monospace, monospace; display: flex; gap: 12px; align-items: center; position: sticky; top: 0; }
+.picker .here span { flex: 1; overflow-wrap: anywhere; }
+.picker .here:hover { background: var(--code); }
+.picker .empty { color: var(--muted); cursor: default; }
+.picker .empty:hover { background: none; }
+label.check { display: flex; align-items: center; gap: 5px; margin: 0; font: 12px system-ui, sans-serif; font-weight: 600; white-space: nowrap; cursor: pointer; }
 progress { width: 100%; height: 8px; }
 .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
 .bar .grow { flex: 1; }
@@ -112,7 +117,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "checked" || k === "disabled" || k === "selected") el[k] = !!v;
     else el.setAttribute(k, v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid == null || kid === false) continue;
     el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
   }
@@ -140,7 +145,7 @@ const state = {
   step: 1, meta: null, error: "", busy: false,
   src: { type: "csv", path: "", host: "", port: "", user: "", password: "", database: "", params: "" },
   connected: false, srcKind: "", tableNames: [], tables: {}, current: "",
-  browse: null,
+  browse: null, browseError: "", showHidden: false,
   out: { type: "csv", path: "", if_exists: "fail", host: "", port: "", user: "", password: "", database: "", params: "" },
   fks: [], notice: "",
   unknown: "fail", unknownTable: "fail", confirm: "", database: "", yaml: "", job: null, imported: null, expanded: {},
@@ -158,22 +163,36 @@ function viewSource() {
         oninput: (e) => { s[key] = e.target.value; } }));
   const body = [];
   if (isFile(s.type)) {
+    const shown = state.browse ? state.browse.entries.filter((e) => e.dir || matchesKind(e.kind, s.type)) : [];
+    const choose = (b, e) => {
+      const full = b.dir.replace(/\/$/, "") + "/" + e.name;
+      if (e.dir) { s.path = full + "/"; browse(s.path); } else { s.path = full; state.browse = null; render(); }
+    };
     body.push(h("div", { class: "row" },
       h("div", { class: "grow" }, h("label", { for: "src_path" }, "File path"),
-        h("input", { id: "src_path", type: "text", value: s.path, placeholder: state.meta.cwd + "/…", spellcheck: "false",
-          oninput: (e) => { s.path = e.target.value; },
-          onkeydown: (e) => { if (e.key === "Enter") connect(); } })),
-      h("button", { class: "btn", onclick: () => browse(state.browse ? null : "") }, state.browse ? "Close" : "Browse…")));
-    if (state.browse) {
+        h("input", { id: "src_path", type: "text", value: s.path, placeholder: state.meta.cwd + "/…", spellcheck: "false", autocomplete: "off",
+          title: "Type a path, or part of one, and the list below follows. Tab completes a single match.",
+          oninput: (e) => { s.path = e.target.value; if (state.browse || state.browseError) browseSoon(); },
+          onkeydown: (e) => {
+            if (e.key === "Enter") connect();
+            // Tab finishes the name when exactly one entry matches.
+            if (e.key === "Tab" && !e.shiftKey && state.browse && state.browse.prefix && shown.length === 1) { e.preventDefault(); choose(state.browse, shown[0]); }
+          } })),
+      h("button", { class: "btn", onclick: () => browse(state.browse || state.browseError ? null : s.path) }, state.browse || state.browseError ? "Close" : "Browse…")));
+    if (state.browse || state.browseError) {
       const b = state.browse;
+      const hiddenToggle = h("label", { class: "check" },
+        h("input", { type: "checkbox", id: "show_hidden", checked: state.showHidden,
+          onchange: (e) => { state.showHidden = e.target.checked; browse(s.path); } }), "Show hidden");
       body.push(h("div", { class: "picker" },
-        h("div", { class: "here" }, b.dir),
-        h("div", { class: "dir", onclick: () => browse(b.parent) }, "↑ parent folder"),
-        b.entries.filter((e) => e.dir || matchesKind(e.kind, s.type)).map((e) =>
-          h("div", { class: e.dir ? "dir" : "", onclick: () => {
-            const full = b.dir.replace(/\/$/, "") + "/" + e.name;
-            if (e.dir) browse(full); else { s.path = full; state.browse = null; render(); }
-          } }, e.dir ? e.name + "/" : e.name))));
+        h("div", { class: "here" }, h("span", {}, b ? b.dir + (b.prefix ? "  ·  names starting with “" + b.prefix + "”" : "") : state.browseError), hiddenToggle),
+        b ? [
+          h("div", { class: "dir", onclick: () => { s.path = b.parent.replace(/\/$/, "") + "/"; browse(s.path); } }, "↑ parent folder"),
+          shown.map((e) => h("div", { class: e.dir ? "dir" : "", onclick: () => choose(b, e) }, e.dir ? e.name + "/" : e.name)),
+          !shown.length ? h("div", { class: "empty" }, b.prefix ? "Nothing here starts with “" + b.prefix + "”." : "No folders or " + s.type.toUpperCase() + " files here.") : null,
+          b.hidden ? h("div", { class: "empty" }, b.hidden + (b.hidden === 1 ? " hidden item is" : " hidden items are") + " not shown. ",
+            h("button", { class: "link", onclick: () => { state.showHidden = true; browse(s.path); } }, "Show")) : null,
+        ] : null));
     }
   } else {
     body.push(h("div", { class: "grid" },
@@ -187,7 +206,7 @@ function viewSource() {
     h("h2", {}, "Where is the data?"),
     h("p", { class: "lead" }, "The source is only ever read. Sanitized data is written somewhere else, which you choose in step 3."),
     h("div", { class: "types" }, KINDS.map(([k, label]) =>
-      h("button", { class: s.type === k ? "on" : "", onclick: () => { s.type = k; state.browse = null; render(); } }, label))),
+      h("button", { class: s.type === k ? "on" : "", onclick: () => { s.type = k; state.browse = null; state.browseError = ""; render(); } }, label))),
     body,
     h("button", { class: "btn primary", disabled: state.busy, onclick: connect }, state.busy ? "Connecting…" : state.connected ? "Reconnect" : "Connect"));
 }
@@ -197,22 +216,34 @@ function matchesKind(fileKind, want) {
   return fileKind === want;
 }
 
-async function browse(dir) {
-  if (dir === null) { state.browse = null; return render(); }
+// browse lists what is at a path. The path can be unfinished ("/data/cu"),
+// in which case the server lists what in /data starts with "cu".
+let browseSeq = 0, browseTimer = null;
+async function browse(path) {
+  clearTimeout(browseTimer);
+  const seq = ++browseSeq;
+  if (path === null) { state.browse = null; state.browseError = ""; return render(); }
   try {
-    const cur = dir || (state.src.path ? state.src.path.replace(/\/[^/]*$/, "") : "");
-    state.browse = await api("GET", "/api/browse?dir=" + encodeURIComponent(cur));
-    state.error = "";
+    const res = await api("GET", "/api/browse?path=" + encodeURIComponent(path || "") + (state.showHidden ? "&hidden=1" : ""));
+    if (seq !== browseSeq) return; // a newer request has been made since
+    state.browse = res; state.browseError = "";
   } catch (e) {
-    try { state.browse = await api("GET", "/api/browse"); } catch (e2) { state.error = e2.message; }
+    if (seq !== browseSeq) return;
+    state.browse = null; state.browseError = e.message;
   }
   render();
+}
+function browseSoon() {
+  clearTimeout(browseTimer);
+  browseTimer = setTimeout(() => browse(state.src.path), 150);
 }
 
 async function connect() {
   state.busy = true; state.error = ""; render();
   try {
     const res = await api("POST", "/api/connect", state.src);
+    if (res.path) state.src.path = res.path;
+    state.browse = null; state.browseError = "";
     state.connected = true; state.srcKind = res.kind; state.database = res.database || ""; state.confirm = "";
     state.fks = res.foreign_keys || []; state.notice = "";
     if (state.out.type === "in_place" && !state.database) state.out.type = "sqlite"; state.tableNames = res.tables; state.tables = {}; state.job = null;
