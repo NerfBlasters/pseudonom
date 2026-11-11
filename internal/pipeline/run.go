@@ -22,6 +22,10 @@ type TableReport struct {
 	Rows    int64     `json:"rows"`
 	Output  string    `json:"output,omitempty"`
 	Columns []ColStat `json:"columns"`
+	// Updated and Truncated are set by in-place runs: the rows actually
+	// rewritten, and whether the table was emptied instead.
+	Updated   int64 `json:"updated,omitempty"`
+	Truncated bool  `json:"truncated,omitempty"`
 	// Dropped and KeptUnlisted name source columns that the config did not
 	// mention and that on_unknown_column removed or let through.
 	Dropped      []string `json:"dropped,omitempty"`
@@ -40,7 +44,13 @@ type Report struct {
 	Warnings   []string `json:"warnings,omitempty"`
 	Key        string   `json:"key"`
 	DryRun     bool     `json:"dry_run"`
-	Seconds    float64  `json:"seconds"`
+	// InPlace and Database are set when a database was rewritten in place.
+	InPlace  bool   `json:"in_place,omitempty"`
+	Database string `json:"database,omitempty"`
+	// ForeignKeys counts the constraints whose columns were rewritten on
+	// both ends and re-verified afterwards.
+	ForeignKeys int     `json:"foreign_keys,omitempty"`
+	Seconds     float64 `json:"seconds"`
 }
 
 // Options control a run.
@@ -51,6 +61,13 @@ type Options struct {
 	// Source and Output, when set, are used instead of the environment.
 	// The UI sets them from what the user typed in.
 	Source, Output *store.Conn
+	// Target is the in-place counterpart of Source and Output.
+	Target *store.Conn
+	// ConfirmDatabase must name the database an in-place run is connected
+	// to. Force overrides the refusal to run on a database that an earlier
+	// in-place run already touched.
+	ConfirmDatabase string
+	Force           bool
 	// Progress is called periodically with the rows written so far; total
 	// is -1 when unknown.
 	Progress func(table string, rows, total int64)
@@ -185,6 +202,14 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 	}
 	eng := engine.New(key)
 	rep := &Report{Key: keySource, DryRun: opts.DryRun}
+
+	if cfg.Mode == config.InPlace {
+		if err := runInPlace(ctx, cfg, eng, opts, rep); err != nil {
+			return nil, err
+		}
+		finish(rep, eng, start)
+		return rep, nil
+	}
 
 	var srcConn, outConn store.Conn
 	if opts.Source != nil {

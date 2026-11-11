@@ -1,10 +1,14 @@
 package web
 
 import (
+	"database/sql"
+	"fmt"
+
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	_ "modernc.org/sqlite"
 	"net/http"
 	"net/url"
 	"os"
@@ -166,5 +170,98 @@ func TestErrorsDoNotEchoPasswords(t *testing.T) {
 	}
 	if strings.Contains(res["_raw"].(string), "s3cr3t-Passw0rd") {
 		t.Errorf("the password is in the error: %s", res["_raw"])
+	}
+}
+
+func TestInPlaceNeedsTheDatabaseName(t *testing.T) {
+	base, token := start(t)
+	path := filepath.Join(t.TempDir(), "staging.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.Exec(`CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT)`)
+	db.Exec(`INSERT INTO people VALUES (1, 'alice@northwind.example')`)
+
+	code, res := call(t, "POST", base+"/api/connect", token, map[string]string{"type": "sqlite", "path": path}, nil)
+	if code != 200 || res["database"] != "staging.db" {
+		t.Fatalf("connect: %d %v", code, res)
+	}
+	cfg := map[string]any{"version": 1, "mode": "in_place", "target": map[string]string{"type": "sqlite"},
+		"tables": []any{map[string]any{"name": "people", "columns": []map[string]string{{"name": "id", "pattern": "keep"}, {"name": "email", "pattern": "email"}}}}}
+	code, res = call(t, "POST", base+"/api/export", token, cfg, nil)
+	if code != 200 || !strings.Contains(res["yaml"].(string), "mode: in_place") || strings.Contains(res["yaml"].(string), "staging") {
+		t.Fatalf("export: %d %v", code, res["yaml"])
+	}
+	finish := func(confirm string) map[string]any {
+		if code, res := call(t, "POST", base+"/api/run", token, map[string]any{"config": cfg, "confirm": confirm}, nil); code != 200 {
+			t.Fatalf("run: %d %v", code, res)
+		}
+		for i := 0; i < 300; i++ {
+			_, res := call(t, "GET", base+"/api/job", token, nil, nil)
+			if res["running"] == false {
+				return res
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("run did not finish")
+		return nil
+	}
+	email := func() (s string) { db.QueryRow(`SELECT email FROM people`).Scan(&s); return }
+
+	for _, wrong := range []string{"", "prod.db"} {
+		if res := finish(wrong); res["error"] == nil || email() != "alice@northwind.example" {
+			t.Fatalf("confirm %q: error %v, email now %q", wrong, res["error"], email())
+		}
+	}
+	if res := finish("staging.db"); res["error"] != nil {
+		t.Fatalf("confirmed run failed: %v", res["error"])
+	}
+	if got := email(); got == "alice@northwind.example" || !strings.HasSuffix(got, ".example") {
+		t.Errorf("email after the in-place run: %q", got)
+	}
+}
+
+func TestForeignKeysAreReported(t *testing.T) {
+	base, token := start(t)
+	path := filepath.Join(t.TempDir(), "keys.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.Exec(`CREATE TABLE accounts (username TEXT PRIMARY KEY, member_no TEXT UNIQUE)`)
+	db.Exec(`CREATE TABLE sessions (id INTEGER PRIMARY KEY, username TEXT REFERENCES accounts(username))`)
+	db.Exec(`CREATE TABLE profiles (username TEXT PRIMARY KEY REFERENCES accounts)`)
+
+	code, res := call(t, "POST", base+"/api/connect", token, map[string]string{"type": "sqlite", "path": path}, nil)
+	if code != 200 {
+		t.Fatalf("connect: %d %v", code, res)
+	}
+	got := map[string]bool{}
+	for _, f := range res["foreign_keys"].([]any) {
+		fk := f.(map[string]any)
+		got[fmt.Sprintf("%v.%v>%v.%v", fk["table"], fk["column"], fk["ref_table"], fk["ref_column"])] = true
+	}
+	if len(got) != 2 || !got["sessions.username>accounts.username"] || !got["profiles.username>accounts.username"] {
+		t.Errorf("foreign keys: %v", got)
+	}
+	_, res = call(t, "GET", base+"/api/table?name=accounts", token, nil, nil)
+	if pk := res["primary_key"].([]any); len(pk) != 1 || pk[0] != "username" {
+		t.Errorf("primary key: %v", res["primary_key"])
+	}
+	_, meta := call(t, "GET", base+"/api/meta", token, nil, nil)
+	only := fmt.Sprint(meta["value_only"])
+	if !strings.Contains(only, "username") || !strings.Contains(only, "scramble") || strings.Contains(only, "city") || strings.Contains(only, "free_text") {
+		t.Errorf("value_only: %v", only)
+	}
+
+	// A CSV has no foreign keys; the field is an empty list, not null.
+	csvPath := filepath.Join(t.TempDir(), "p.csv")
+	os.WriteFile(csvPath, []byte("a\n1\n"), 0o600)
+	_, res = call(t, "POST", base+"/api/connect", token, map[string]string{"type": "csv", "path": csvPath}, nil)
+	if fks, ok := res["foreign_keys"].([]any); !ok || len(fks) != 0 {
+		t.Errorf("csv foreign keys: %#v", res["foreign_keys"])
 	}
 }

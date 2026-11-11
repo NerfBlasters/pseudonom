@@ -21,6 +21,9 @@ import (
 
 const Version = 1
 
+// InPlace is the mode that rewrites a database where it is.
+const InPlace = "in_place"
+
 // Endpoint kinds.
 const (
 	CSV      = "csv"
@@ -42,9 +45,15 @@ func IsServer(kind string) bool { return kind == MySQL || kind == Postgres || ki
 
 // Config is the whole file.
 type Config struct {
-	Version int      `yaml:"version" json:"version"`
-	Source  Endpoint `yaml:"source" json:"source"`
-	Output  Endpoint `yaml:"output" json:"output"`
+	Version int `yaml:"version" json:"version"`
+	// Mode is "copy" (default): read the source, write a sanitized copy to
+	// the output. Or "in_place": rewrite the target database where it is.
+	Mode   string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Source Endpoint `yaml:"source,omitempty" json:"source"`
+	Output Endpoint `yaml:"output,omitempty" json:"output"`
+	// Target is the database an in_place run modifies. Its connection comes
+	// from PSEUDONOM_TARGET_*, deliberately not from the source variables.
+	Target  Endpoint `yaml:"target,omitempty" json:"target"`
 	Options Options  `yaml:"options,omitempty" json:"options"`
 	Tables  []Table  `yaml:"tables" json:"tables"`
 }
@@ -74,6 +83,11 @@ type Options struct {
 	// what stops a newly added column of personal data from flowing into the
 	// sanitized copy unreviewed.
 	OnUnknownColumn string `yaml:"on_unknown_column,omitempty" json:"on_unknown_column,omitempty"`
+	// OnUnknownTable applies to in_place runs: what to do when the target
+	// has a table the config does not list. "fail" (default) stops, because
+	// an unlisted table would stay in the database exactly as it was;
+	// "keep" accepts that.
+	OnUnknownTable string `yaml:"on_unknown_table,omitempty" json:"on_unknown_table,omitempty"`
 	// KeyEnv names the environment variable holding the secret key. It
 	// defaults to PSEUDONOM_KEY.
 	KeyEnv string `yaml:"key_env,omitempty" json:"key_env,omitempty"`
@@ -87,7 +101,10 @@ type Table struct {
 	// that customer's dates by the same amount. By default the row's other
 	// pseudonymized columns are used.
 	DateAnchor []string `yaml:"date_anchor,omitempty" json:"date_anchor,omitempty"`
-	Columns    []Column `yaml:"columns" json:"columns"`
+	// Truncate, for in_place runs, deletes every row of the table instead
+	// of rewriting it. Use it for logs and caches nobody needs in dev.
+	Truncate bool     `yaml:"truncate,omitempty" json:"truncate,omitempty"`
+	Columns  []Column `yaml:"columns,omitempty" json:"columns"`
 }
 
 // Column is one column, or one JSON path such as "orders[].address.city".
@@ -153,6 +170,36 @@ func (c *Config) Validate() error {
 	if c.Version != Version {
 		return fmt.Errorf("config: version must be %d, got %d", Version, c.Version)
 	}
+	switch c.Mode {
+	case "", "copy":
+		if c.Target != (Endpoint{}) {
+			return fmt.Errorf("config: target is only for mode: in_place")
+		}
+	case InPlace:
+		if c.Source != (Endpoint{}) || c.Output != (Endpoint{}) {
+			return fmt.Errorf("config: an in_place run has a target, not a source and output")
+		}
+		if c.Target.Type != SQLite && !IsServer(c.Target.Type) {
+			return fmt.Errorf("config: target.type %q must be a database: sqlite, mysql, postgres or mssql", c.Target.Type)
+		}
+		if c.Target.IfExists != "" {
+			return fmt.Errorf("config: target does not take if_exists")
+		}
+		if c.Options.OnUnknownColumn == "drop" {
+			return fmt.Errorf("config: on_unknown_column: drop is not available in_place; use fail or keep")
+		}
+		switch c.Options.OnUnknownTable {
+		case "", "fail", "keep":
+		default:
+			return fmt.Errorf("config: options.on_unknown_table %q must be fail or keep", c.Options.OnUnknownTable)
+		}
+		return c.validateTables()
+	default:
+		return fmt.Errorf("config: mode %q must be copy or in_place", c.Mode)
+	}
+	if c.Options.OnUnknownTable != "" {
+		return fmt.Errorf("config: options.on_unknown_table is only for mode: in_place")
+	}
 	if !kinds[c.Source.Type] {
 		return fmt.Errorf("config: source.type %q is not one of %s", c.Source.Type, kindList())
 	}
@@ -174,6 +221,15 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: options.on_unknown_column %q must be fail, keep or drop", c.Options.OnUnknownColumn)
 	}
+	return c.validateTables()
+}
+
+func (c *Config) validateTables() error {
+	switch c.Options.OnUnknownColumn {
+	case "", "fail", "keep", "drop":
+	default:
+		return fmt.Errorf("config: options.on_unknown_column %q must be fail, keep or drop", c.Options.OnUnknownColumn)
+	}
 	if len(c.Tables) == 0 {
 		return fmt.Errorf("config: no tables")
 	}
@@ -186,6 +242,15 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: table %q is listed twice", t.Name)
 		}
 		seenTable[t.Name] = true
+		if t.Truncate {
+			if c.Mode != InPlace {
+				return fmt.Errorf("config: table %q: truncate is only for mode: in_place (in a copy, simply leave the table out)", t.Name)
+			}
+			if len(t.Columns) > 0 {
+				return fmt.Errorf("config: table %q: a truncated table lists no columns", t.Name)
+			}
+			continue
+		}
 		seen := map[string]bool{}
 		for _, col := range t.Columns {
 			if col.Name == "" {
@@ -228,6 +293,7 @@ const header = `# pseudonom configuration
 #   PSEUDONOM_OUTPUT_DSN           (or _HOST, _PORT, _USER, _PASSWORD, _DATABASE)
 #   PSEUDONOM_SOURCE_PATH          overrides source.path for file sources
 #   PSEUDONOM_OUTPUT_PATH          overrides output.path for file outputs
+#   PSEUDONOM_TARGET_DSN           the database a "mode: in_place" run rewrites
 #
 # Run it with:  pseudonom run -c pseudonom.yaml
 
