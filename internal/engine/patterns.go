@@ -237,6 +237,23 @@ func LearnsFromRow(name string) bool {
 	return name == "email" || name == "username" || name == "hostname"
 }
 
+// ValueOnly reports whether a pattern's result depends on nothing but the
+// value (and the key), so that the same value gets the same replacement in
+// any column of any table. Only such patterns can be used on a key and on
+// the foreign keys that point at it. email, username and hostname qualify
+// because row-derived results are learned up front and then reused.
+func ValueOnly(name string, options map[string]string) bool {
+	switch name {
+	case "given_name", "family_name", "full_name", "email", "username", "company", "phone",
+		"street_address", "full_address", "ssn", "credit_card", "uuid", "scramble", "token",
+		"ip_address", "mac_address", "hostname", "url", "date_of_birth":
+		return true
+	case "date":
+		return options["consistency"] == "value"
+	}
+	return false
+}
+
 // IsDate reports whether the pattern moves dates.
 func IsDate(name string) bool { return name == "date" || name == "date_of_birth" }
 

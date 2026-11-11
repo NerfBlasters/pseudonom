@@ -229,20 +229,69 @@ Because this destroys the original values, the mode is fenced in:
 - **Everything is checked first.** The config is validated against the whole
   database before the first row is changed, and `--dry-run` changes nothing.
 
-Limits of in-place mode:
+### Keys and foreign keys
+
+Keys that are themselves personal data (an email or username as primary key,
+a member number other tables point at) can be replaced, and every row that
+refers to them still refers to the same row afterwards. Nothing extra is
+needed in the config beyond giving **both ends the same pattern**:
+
+```yaml
+  - name: accounts
+    columns:
+      - {name: username, pattern: username}     # primary key
+  - name: sessions
+    columns:
+      - {name: id, pattern: keep}
+      - {name: username, pattern: username}     # references accounts.username
+```
+
+This works because a replacement depends only on the value and the key, so
+the same username becomes the same new username wherever it appears. During
+the run pseudonom:
+
+1. reads the database's foreign keys and refuses to start if a link would
+   break: only one end is being replaced, the two ends use different patterns
+   or options, or the pattern depends on the rest of the row (`city`,
+   `postal_code`, `free_text`, `numeric_noise`, and `date` unless
+   `consistency: value`);
+2. suspends the affected constraints, because while a parent has its new
+   value and a child still has the old one the link is genuinely broken, and
+   because `ON UPDATE CASCADE` would otherwise rewrite the children a second
+   time;
+3. restores the constraints and counts orphaned rows. PostgreSQL and SQL
+   Server re-check every row as the constraint comes back. If any link no
+   longer holds, the run fails.
+
+Suspending means: PostgreSQL drops and re-creates the constraint, SQL Server
+disables and re-enables it with a full check, MySQL turns off
+`FOREIGN_KEY_CHECKS` for the session. The account needs the rights to do so
+(table owner, in practice).
+
+A link that is **not declared** as a foreign key in the database cannot be
+checked. It still survives if you give both columns the same pattern, but
+pseudonom will not notice if you forget one.
+
+Unique columns are handled the same way whether or not they are keys. A
+row's replacement may be a value another row has not given up yet; such
+values are held back and written once the other row has moved, and a cycle
+of rows waiting on each other is broken by moving one of them through a
+temporary value.
+
+### Limits of in-place mode
 
 - Each rewritten table needs a **primary key** (SQLite's implicit rowid
   counts). Tables without one can be truncated, or sanitized in copy mode.
-- **Primary key columns cannot be changed.** Rows are located by them and
-  other tables point at them. If a key is itself personal data (an email as
-  primary key), use copy mode for that table.
-- A changed column that **other tables reference by foreign key** needs
-  `ON UPDATE CASCADE`, or the database will reject the update.
-- A **unique column whose values are densely packed** (every number from
-  0000 to 9999 in use) can fail: one row's new value may equal another row's
-  not-yet-replaced value. Emails, names and similar sparse values are fine.
+- **Keys of a table whose key is replaced are held in memory** for the
+  duration of that table, as are values waiting for another row to move.
+- A **unique column whose values are tightly packed** (every code from 000
+  to 999 in use) takes several statements per row instead of a batched
+  update, so it is much slower.
+- Uniqueness that spans **several rewritten columns** at once may not be
+  resolvable; the run then fails and says so.
 - It is **not atomic across the database**. Rows are committed in batches;
-  a failure leaves the clone partly sanitized and the marker says so.
+  a failure leaves the clone partly sanitized, possibly with foreign keys
+  still suspended, and the marker says so. Start again from a fresh clone.
 - Old values can linger in **backups, write-ahead logs, replicas and free
   pages**. Promote the clone by dump and restore if that matters to you.
 - Triggers on the tables fire for these updates.

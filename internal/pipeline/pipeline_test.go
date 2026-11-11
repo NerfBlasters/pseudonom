@@ -449,9 +449,23 @@ func TestInPlace(t *testing.T) {
 	refused("unlisted column", err, "avatar")
 
 	cfg = inPlaceConfig()
-	cfg.Tables[1].Columns[0].Pattern = "scramble"
+	cfg.Tables[1].Columns[0].Pattern = "city"
 	_, err = run(cfg, Options{ConfirmDatabase: "staging.db"})
-	refused("primary key column", err, "part of the primary key")
+	refused("row-dependent pattern on a key", err, "cannot be used on a key")
+
+	// orders.customer_email references customers.email: both or neither.
+	cfg = inPlaceConfig()
+	cfg.Tables[0].Columns[2].Pattern = "keep"
+	_, err = run(cfg, Options{ConfirmDatabase: "staging.db"})
+	refused("only one end of a foreign key", err, "orders.customer_email references customers.email")
+	cfg = inPlaceConfig()
+	cfg.Tables[0].Columns[2].Pattern = "scramble"
+	_, err = run(cfg, Options{ConfirmDatabase: "staging.db"})
+	refused("different patterns on the two ends", err, "different patterns")
+	cfg = inPlaceConfig()
+	cfg.Tables[1] = config.Table{Name: "customers", Truncate: true}
+	_, err = run(cfg, Options{ConfirmDatabase: "staging.db"})
+	refused("emptying a referenced table", err, "would orphan")
 
 	// The source variables must never be what an in-place run connects to.
 	_, err = Run(context.Background(), inPlaceConfig(), Options{ConfirmDatabase: "staging.db",
@@ -569,4 +583,114 @@ func TestInPlaceNeedsAKeyAndManyBatches(t *testing.T) {
 		t.Errorf("distinct %d, leaked %d, notes agreeing with people %d", distinct, leaked, agree)
 	}
 	db.Close()
+}
+
+// Natural keys that are personal data: the key and everything pointing at
+// it are replaced, and every link still holds afterwards.
+func TestInPlaceRewritesKeysAndTheirForeignKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.db")
+	db, _ := sql.Open("sqlite", path)
+	defer db.Close()
+	for _, q := range []string{
+		`CREATE TABLE accounts (username TEXT PRIMARY KEY, first_name TEXT, last_name TEXT, member_no TEXT UNIQUE)`,
+		`CREATE TABLE sessions (id INTEGER PRIMARY KEY, username TEXT REFERENCES accounts(username) ON UPDATE CASCADE)`,
+		`CREATE TABLE profiles (username TEXT PRIMARY KEY REFERENCES accounts, bio TEXT)`,
+		`CREATE TABLE cards (member_no TEXT, slot INTEGER, PRIMARY KEY (member_no, slot), FOREIGN KEY (member_no) REFERENCES accounts(member_no))`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n = 2600 // several key chunks
+	tx, _ := db.Begin()
+	for i := 0; i < n; i++ {
+		u, m := fmt.Sprintf("user%04d", i), fmt.Sprintf("M-%06d", i*7)
+		tx.Exec(`INSERT INTO accounts VALUES (?, 'Alice', 'Johnson', ?)`, u, m)
+		tx.Exec(`INSERT INTO sessions (username) VALUES (?), (?)`, u, u)
+		tx.Exec(`INSERT INTO profiles VALUES (?, 'bio')`, u)
+		tx.Exec(`INSERT INTO cards VALUES (?, 1), (?, 2)`, m, m)
+	}
+	tx.Exec(`INSERT INTO sessions (username) VALUES (NULL)`)
+	tx.Commit()
+	// The first account is built from its owner's name; its sessions and
+	// profile have no name beside them and must still follow it.
+	db.Exec(`UPDATE accounts SET username = 'ajohnson' WHERE username = 'user0000'`)
+	db.Exec(`UPDATE sessions SET username = 'ajohnson' WHERE username = 'user0000'`)
+	db.Exec(`UPDATE profiles SET username = 'ajohnson' WHERE username = 'user0000'`)
+
+	cfg := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: "sqlite", Path: path},
+		Tables: []config.Table{
+			{Name: "sessions", Columns: cols("id", "keep", "username", "username")},
+			{Name: "cards", Columns: cols("member_no", "scramble", "slot", "keep")},
+			{Name: "accounts", Columns: cols("username", "username", "first_name", "given_name", "last_name", "family_name", "member_no", "scramble")},
+			{Name: "profiles", Columns: cols("username", "username", "bio", "keep")},
+		}}
+	rep, err := Run(context.Background(), cfg, Options{Getenv: env(nil), ConfirmDatabase: "keys.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ForeignKeys != 3 {
+		t.Errorf("verified %d foreign keys, want 3", rep.ForeignKeys)
+	}
+	count := func(q string) (c int) {
+		if err := db.QueryRow(q).Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for what, got := range map[string]int{
+		"accounts":                 count(`SELECT COUNT(DISTINCT username) FROM accounts`),
+		"profiles joined":          count(`SELECT COUNT(*) FROM profiles p JOIN accounts a ON a.username = p.username`),
+		"sessions joined (2 each)": count(`SELECT COUNT(*) FROM sessions s JOIN accounts a ON a.username = s.username`) / 2,
+		"cards joined (2 each)":    count(`SELECT COUNT(*) FROM cards c JOIN accounts a ON a.member_no = c.member_no`) / 2,
+		"distinct member numbers":  count(`SELECT COUNT(DISTINCT member_no) FROM accounts`),
+	} {
+		if got != n {
+			t.Errorf("%s: %d, want %d", what, got, n)
+		}
+	}
+	// Rows keep their rowid, so each can be compared with what it was.
+	if same := count(`SELECT COUNT(*) FROM accounts WHERE username = printf('user%04d', rowid - 1) OR member_no = printf('M-%06d', (rowid - 1) * 7)`); same > 3 {
+		t.Errorf("%d accounts kept their own username or member number", same)
+	}
+	if count(`SELECT COUNT(*) FROM sessions WHERE username IS NULL`) != 1 {
+		t.Errorf("the NULL foreign key did not stay NULL")
+	}
+	var user, first, last string
+	db.QueryRow(`SELECT a.username, first_name, last_name FROM accounts a JOIN profiles p ON p.username = a.username JOIN sessions s ON s.username = a.username WHERE a.rowid = 1`).Scan(&user, &first, &last)
+	if want := strings.ToLower(first[:1] + last); user != want || user == "ajohnson" {
+		t.Errorf("the name-derived key became %q; want %q, shared by its profile and sessions", user, want)
+	}
+}
+
+// Every value of a code in use at once: each replacement is some other row's
+// current value, so nothing can move until a cycle is broken.
+func TestInPlaceDenseUniqueColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dense.db")
+	db, _ := sql.Open("sqlite", path)
+	defer db.Close()
+	db.Exec(`CREATE TABLE lockers (code CHAR(3) PRIMARY KEY, n INTEGER UNIQUE, owner TEXT) WITHOUT ROWID`)
+	db.Exec(`CREATE TABLE visits (id INTEGER PRIMARY KEY, code CHAR(3) REFERENCES lockers(code), n INTEGER REFERENCES lockers(n))`)
+	tx, _ := db.Begin()
+	for i := 0; i < 1000; i++ {
+		tx.Exec(`INSERT INTO lockers VALUES (?, ?, ?)`, fmt.Sprintf("%03d", i), 1000+i, fmt.Sprintf("owner%d", i))
+		tx.Exec(`INSERT INTO visits (code, n) VALUES (?, ?)`, fmt.Sprintf("%03d", i), 1000+i)
+	}
+	tx.Commit()
+	cfg := &config.Config{Version: 1, Mode: config.InPlace, Target: config.Endpoint{Type: "sqlite", Path: path},
+		Tables: []config.Table{
+			{Name: "lockers", Columns: cols("code", "scramble", "n", "scramble", "owner", "keep")},
+			{Name: "visits", Columns: cols("id", "keep", "code", "scramble", "n", "scramble")},
+		}}
+	if _, err := Run(context.Background(), cfg, Options{Getenv: env(nil), ConfirmDatabase: "dense.db"}); err != nil {
+		t.Fatal(err)
+	}
+	var codes, joined, moved, shaped int
+	db.QueryRow(`SELECT COUNT(DISTINCT code) FROM lockers`).Scan(&codes)
+	db.QueryRow(`SELECT COUNT(*) FROM visits v JOIN lockers l ON l.code = v.code AND l.n = v.n`).Scan(&joined)
+	db.QueryRow(`SELECT COUNT(*) FROM lockers WHERE owner <> 'owner' || CAST(code AS INTEGER)`).Scan(&moved)
+	db.QueryRow(`SELECT COUNT(*) FROM lockers WHERE code GLOB '[0-9][0-9][0-9]' AND typeof(n) = 'integer' AND n BETWEEN 1000 AND 9999`).Scan(&shaped)
+	if codes != 1000 || joined != 1000 || moved < 990 || shaped != 1000 {
+		t.Errorf("distinct codes %d, visits still joined %d, lockers that moved %d, values of the right shape %d; want 1000, 1000, ~1000, 1000", codes, joined, moved, shaped)
+	}
 }
