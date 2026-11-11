@@ -399,6 +399,65 @@ Besides the three steps, the page has:
 - **Word lists**: see [Word lists](#word-lists). Lists edited in the page are
   held in memory for the session.
 
+## Threat model: can the output be reversed?
+
+pseudonom pseudonymizes; it does not anonymize. The output is much safer to
+hand to developers and tools than production data, but it is not public
+data, and it should not be treated as such.
+
+**The key is the whole secret.** Every replacement is derived from the key
+with HMAC-SHA256. Knowing how pseudonom works, which anyone can, gives no way
+to compute a replacement backwards or to test a guess at an original value.
+It follows that:
+
+- With the key, most values can be recovered: digit and identifier
+  replacements can be undone directly, names and emails by running candidate
+  values forward and matching, and SSNs and phone numbers by trying them all.
+  Guard the key like access to production.
+- A guessable key is as bad as a leaked one. Any key of 16 characters or
+  more is accepted; use `pseudonom keygen`.
+- If separate runs do not have to agree with each other, do not keep a key at
+  all. With `PSEUDONOM_KEY` unset a random one is used for the run and then
+  gone, and nothing can reverse the output.
+
+**What someone without the key can still learn:**
+
+- *What is kept on purpose.* State, a phone number's country and area code,
+  a card's issuer prefix, the year of birth, public mail domains
+  (`gmail.com`), a MAC address's vendor prefix, URL paths, and every value's
+  length, casing, punctuation and accented characters. Columns set to `keep`
+  are untouched.
+- *Other people, from one known person.* Names are mapped word by word and
+  the same everywhere. Someone who can find a row they know (their own, a
+  colleague's) learns what "John" became for every John in the data, and
+  likewise a surname or a company's email domain.
+- *Common values, by counting.* The most frequent replacement surname is
+  probably the most frequent real one, and the busiest replacement city in a
+  state probably its largest. The consistency that keeps joins working is
+  what makes this possible.
+- *Individuals, by linking.* Year of birth, state, dates moved by at most
+  `max_days`, amounts moved by at most `percent`, and whatever is kept can
+  together single a person out for someone holding another dataset to match
+  against.
+- *Whatever free text still says.* `free_text` replaces emails, phone
+  numbers, SSNs, card numbers, IPs, URLs and the row's own names. Other
+  names in notes pass through.
+
+To reduce these: `null`, `fixed` or `mask` columns nobody needs; use `token`
+or `scramble` where realism does not matter; raise `max_days` and `percent`;
+give a column its own `namespace` option so its values are not mapped like
+the same values elsewhere (at the cost of joins on it).
+
+**In-place runs leave the originals in the database's storage.** Rows are
+rewritten with ordinary updates and nothing is cleaned up afterwards, so the
+old values can remain in dead row versions, transaction logs, binary logs,
+SQLite free pages, and any backup or snapshot taken before the run. They are
+not visible through SQL, but they may be to someone holding the database
+files or backups. Before handing an in-place-sanitized database on, dump and
+restore it into a fresh database (or vacuum it and clear its logs), and do
+not pass on earlier backups. Copy mode does not have this problem: only
+sanitized values are ever written to the output.
+
 ## Limits worth knowing
 
 - **Suggestions are not a guarantee.** Auto-detection uses column names and a
