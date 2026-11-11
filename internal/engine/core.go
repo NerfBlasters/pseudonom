@@ -1,0 +1,445 @@
+// Package engine implements the pseudonymization patterns.
+//
+// Every replacement is derived from HMAC-SHA256(key, namespace, input), so a
+// given key maps the same input to the same output in every table, file and
+// run. That is what keeps joins, foreign keys and "these two customers share a
+// surname" relationships intact after sanitizing. Mappings that must stay
+// distinct (emails, usernames, names, phone numbers, ...) are additionally
+// kept injective within a run: two different inputs never share an output.
+package engine
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/NerfBlasters/pseudonom/internal/data"
+)
+
+// maxAttempts bounds the search for an unclaimed output. Generators widen
+// their output space as the attempt number grows, so reaching the bound means
+// the input space is genuinely larger than the output space (for example a
+// one-character value); the collision is then accepted and counted.
+const maxAttempts = 48
+
+type claim [12]byte
+
+// Engine is a keyed, deterministic value mapper. It is safe for concurrent use.
+type Engine struct {
+	key []byte
+
+	mu     sync.Mutex
+	owners map[string]map[claim]claim
+	subs   map[string]*Engine
+	memo   map[string]map[claim]string
+
+	// Collisions counts values for which no unclaimed output was found.
+	Collisions int64
+}
+
+// New returns an engine for the given secret key.
+func New(key []byte) *Engine {
+	return &Engine{key: append([]byte(nil), key...), owners: map[string]map[claim]claim{}}
+}
+
+func (e *Engine) seed(ns, input string, attempt int) [32]byte {
+	m := hmac.New(sha256.New, e.key)
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(attempt))
+	m.Write([]byte(ns))
+	m.Write([]byte{0})
+	m.Write([]byte(input))
+	m.Write([]byte{0})
+	m.Write(n[:])
+	var out [32]byte
+	copy(out[:], m.Sum(nil))
+	return out
+}
+
+func (e *Engine) rng(ns, input string, attempt int) *rand.Rand {
+	return rand.New(rand.NewChaCha8(e.seed(ns, input, attempt)))
+}
+
+func digest(s string) claim {
+	h := sha256.Sum256([]byte(s))
+	var c claim
+	copy(c[:], h[:])
+	return c
+}
+
+// pick derives a value from the input with no uniqueness guarantee. Use it
+// for low-cardinality values (cities, initials) where sharing is natural.
+func (e *Engine) pick(ns, input string, gen func(r *rand.Rand) string) string {
+	return gen(e.rng(ns, input, 0))
+}
+
+// mapInjective derives a value from the input and guarantees, within this
+// run, that no other input in the namespace receives the same output. gen is
+// called with increasing attempt numbers until it yields an unclaimed value
+// that also differs from the input.
+func (e *Engine) mapInjective(ns, input string, gen func(r *rand.Rand, attempt int) string) string {
+	in := digest(input)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	owned := e.owners[ns]
+	if owned == nil {
+		owned = map[claim]claim{}
+		e.owners[ns] = owned
+	}
+	last := ""
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		out := gen(e.rng(ns, input, attempt), attempt)
+		if out == "" {
+			continue
+		}
+		last = out
+		if strings.EqualFold(out, input) {
+			continue
+		}
+		k := digest(strings.ToLower(out))
+		owner, taken := owned[k]
+		if !taken {
+			owned[k] = in
+			return out
+		}
+		if owner == in {
+			return out
+		}
+	}
+	e.Collisions++
+	return last
+}
+
+// --- character classes -------------------------------------------------------
+
+const (
+	consonants    = "bcdfghjklmnprstvwz"
+	vowels        = "aeiou"
+	accentedLower = "áàâäãåéèêëíìîïóòôöõúùûü"
+	accentedUpper = "ÁÀÂÄÃÅÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜ"
+)
+
+var (
+	accentedLowerRunes = []rune(accentedLower)
+	accentedUpperRunes = []rune(accentedUpper)
+)
+
+func span(r *rand.Rand, lo, hi rune) rune { return lo + rune(r.IntN(int(hi-lo)+1)) }
+
+// scrambleRune replaces a character with another of the same class: digit for
+// digit, lower-case letter for lower-case letter, and likewise within the
+// common non-Latin scripts. Punctuation, whitespace and symbols are returned
+// unchanged so the shape of the value survives.
+func scrambleRune(r *rand.Rand, c rune) rune {
+	switch {
+	case c >= '0' && c <= '9':
+		return span(r, '0', '9')
+	case c >= 'a' && c <= 'z':
+		return span(r, 'a', 'z')
+	case c >= 'A' && c <= 'Z':
+		return span(r, 'A', 'Z')
+	case c < 0x80:
+		return c
+	case c >= 0xC0 && c <= 0x24F && unicode.IsLetter(c):
+		if unicode.IsUpper(c) {
+			return accentedUpperRunes[r.IntN(len(accentedUpperRunes))]
+		}
+		return accentedLowerRunes[r.IntN(len(accentedLowerRunes))]
+	case c >= 0x410 && c <= 0x42F:
+		return span(r, 0x410, 0x42F)
+	case c >= 0x430 && c <= 0x44F:
+		return span(r, 0x430, 0x44F)
+	case c >= 0x391 && c <= 0x3A1:
+		return span(r, 0x391, 0x3A1)
+	case c >= 0x3B1 && c <= 0x3C1:
+		return span(r, 0x3B1, 0x3C1)
+	case c >= 0x5D0 && c <= 0x5EA:
+		return span(r, 0x5D0, 0x5EA)
+	case c >= 0x621 && c <= 0x64A:
+		return span(r, 0x621, 0x64A)
+	case c >= 0x3041 && c <= 0x3096:
+		return span(r, 0x3041, 0x3096)
+	case c >= 0x30A1 && c <= 0x30FA:
+		return span(r, 0x30A1, 0x30FA)
+	case c >= 0x4E00 && c <= 0x9FFF:
+		return span(r, 0x4E00, 0x9FA5)
+	case c >= 0xAC00 && c <= 0xD7A3:
+		return span(r, 0xAC00, 0xD7A3)
+	case unicode.IsDigit(c):
+		return c
+	case unicode.IsLetter(c):
+		// A letter in a script with no table above. It cannot be left in
+		// place, so it degrades to an ASCII letter of the same case.
+		if unicode.IsUpper(c) {
+			return span(r, 'A', 'Z')
+		}
+		return span(r, 'a', 'z')
+	}
+	return c
+}
+
+func scrambleString(r *rand.Rand, s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	first := true
+	for _, c := range s {
+		out := scrambleRune(r, c)
+		// A number that did not start with zero must not start with one
+		// afterwards, or an integer column would lose a digit.
+		if first && c >= '1' && c <= '9' {
+			out = span(r, '1', '9')
+		}
+		if unicode.IsDigit(c) || unicode.IsLetter(c) {
+			first = false
+		}
+		b.WriteRune(out)
+	}
+	return b.String()
+}
+
+func scrambleHex(r *rand.Rand, s string) string {
+	const lower, upper = "0123456789abcdef", "0123456789ABCDEF"
+	var b strings.Builder
+	for _, c := range s {
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'):
+			b.WriteByte(lower[r.IntN(16)])
+		case c >= 'A' && c <= 'F':
+			b.WriteByte(upper[r.IntN(16)])
+		default:
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// synthWord builds a pronounceable lower-case word of exactly n letters. It
+// is the unbounded fallback behind every finite word pool.
+func synthWord(r *rand.Rand, n int) string {
+	b := make([]byte, n)
+	vowel := r.IntN(4) == 0
+	for i := range b {
+		if vowel {
+			b[i] = vowels[r.IntN(len(vowels))]
+		} else {
+			b[i] = consonants[r.IntN(len(consonants))]
+		}
+		vowel = !vowel
+	}
+	return string(b)
+}
+
+// poolWord returns a pool word with exactly n letters. Early attempts draw
+// from the pool; later ones synthesize, so the search always terminates with
+// a fresh candidate even after the pool's bucket for that length is used up.
+func poolWord(r *rand.Rand, pool *data.Pool, n, attempt int) string {
+	if bucket := pool.ByLen[n]; len(bucket) > 0 && attempt < 4 {
+		return bucket[r.IntN(len(bucket))]
+	}
+	return synthWord(r, n)
+}
+
+// --- case style --------------------------------------------------------------
+
+// styleLike re-cases alias to match src: UPPER, lower, Title, or, for mixed
+// spellings such as "McDonald", the same per-position pattern.
+func styleLike(src, alias string) string {
+	var hasUpper, hasLower bool
+	letters := 0
+	firstUpper := false
+	for _, c := range src {
+		if !unicode.IsLetter(c) {
+			continue
+		}
+		if letters == 0 {
+			firstUpper = unicode.IsUpper(c)
+		}
+		letters++
+		if unicode.IsUpper(c) {
+			hasUpper = true
+		} else if unicode.IsLower(c) {
+			hasLower = true
+		}
+	}
+	switch {
+	case letters == 0:
+		return alias
+	case hasUpper && !hasLower:
+		return strings.ToUpper(alias)
+	case hasLower && !hasUpper:
+		return strings.ToLower(alias)
+	}
+	upperCount := 0
+	for _, c := range src {
+		if unicode.IsUpper(c) {
+			upperCount++
+		}
+	}
+	if firstUpper && upperCount == 1 {
+		return titleCase(alias)
+	}
+	// Mixed case: copy the pattern position by position.
+	srcRunes := []rune(src)
+	out := []rune(strings.ToLower(alias))
+	for i := range out {
+		if i < len(srcRunes) && unicode.IsUpper(srcRunes[i]) {
+			out[i] = unicode.ToUpper(out[i])
+		}
+	}
+	return string(out)
+}
+
+func titleCase(s string) string {
+	s = strings.ToLower(s)
+	r, size := utf8.DecodeRuneInString(s)
+	if size == 0 {
+		return s
+	}
+	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// isLatin reports whether every letter is ASCII or accented Latin.
+func isLatin(s string) bool {
+	for _, c := range s {
+		if c >= 0x250 && unicode.IsLetter(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// carryAccents re-introduces non-ASCII letters at the positions where the
+// source had them, so a sanitized "José" still exercises multi-byte handling.
+func carryAccents(r *rand.Rand, src, alias string) string {
+	s, a := []rune(src), []rune(alias)
+	for i := range a {
+		if i < len(s) && s[i] >= 0x80 && unicode.IsLetter(s[i]) {
+			a[i] = scrambleRune(r, s[i])
+		}
+	}
+	return string(a)
+}
+
+// token is a run of letters, a run of digits, or a run of anything else.
+type token struct {
+	text string
+	kind byte // 'L' letters, 'D' digits, 'S' separator
+}
+
+func tokenize(s string) []token {
+	var out []token
+	var cur []rune
+	var kind byte
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, token{string(cur), kind})
+			cur = cur[:0]
+		}
+	}
+	for _, c := range s {
+		k := byte('S')
+		switch {
+		case unicode.IsLetter(c):
+			k = 'L'
+		case c >= '0' && c <= '9':
+			k = 'D'
+		}
+		if k != kind {
+			flush()
+			kind = k
+		}
+		cur = append(cur, c)
+	}
+	flush()
+	return out
+}
+
+func lettersOnly(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if unicode.IsLetter(c) {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if c >= '0' && c <= '9' {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// fillDigits writes the digits of repl over the digit positions of template,
+// leaving every other character where it was.
+func fillDigits(template, repl string) string {
+	var b strings.Builder
+	i := 0
+	for _, c := range template {
+		if c >= '0' && c <= '9' && i < len(repl) {
+			b.WriteByte(repl[i])
+			i++
+		} else {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+func randDigits(r *rand.Rand, n int) string {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('0' + r.IntN(10))
+	}
+	return string(b)
+}
+
+var accentFold = func() map[rune]rune {
+	m := map[rune]rune{}
+	for base, variants := range map[rune]string{
+		'a': "áàâäãåāăą", 'c': "çćĉċč", 'd': "ďđ", 'e': "éèêëēĕėęě", 'g': "ĝğġģ", 'h': "ĥħ",
+		'i': "íìîïĩīĭįı", 'j': "ĵ", 'k': "ķ", 'l': "ĺļľŀł", 'n': "ñńņňŉ", 'o': "óòôöõøōŏő",
+		'r': "ŕŗř", 's': "śŝşšß", 't': "ţťŧ", 'u': "úùûüũūŭůűų", 'w': "ŵ", 'y': "ýÿŷ", 'z': "źżž",
+	} {
+		for _, v := range variants {
+			m[v] = base
+		}
+	}
+	return m
+}()
+
+// fold lower-cases a word and strips its accents, so that "María", "MARIA"
+// and "maria" are one name with one replacement.
+func fold(s string) string {
+	lc := strings.ToLower(s)
+	if isASCII(lc) {
+		return lc
+	}
+	var b strings.Builder
+	for _, c := range lc {
+		if base, ok := accentFold[c]; ok {
+			b.WriteRune(base)
+		} else {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}

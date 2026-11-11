@@ -1,0 +1,6 @@
+id,first_name,last_name,email,phone,street,city,state,zip,dob,ssn,card_number,signup_date,last_login,balance,notes
+1,Alice,Johnson,alice.johnson@northwind-traders.example,(312) 555-0142,1420 W. Maple Ave Apt 3B,Springfield,IL,62704,1984-07-12,078-05-1120,4111 1111 1111 1111,2021-03-04,2024-02-28T13:45:10Z,1520.75,"Called about invoice; reach Alice at alice.johnson@northwind-traders.example or (312) 555-0142"
+2,Bob,Johnson,bjohnson@gmail.com,312.555.0143,77 Oak St,Chicago,IL,60614-2301,1979-11-30,219-09-9999,5500-0000-0000-0004,2021-03-09,2024-03-01T08:00:00Z,-42.10,Husband of customer 1
+3,María,O'Brien-Smith,maria.obriensmith@northwind-traders.example,+1 415 555 0199 ext. 12,"9 Elm Court, Suite 200",San Francisco,CA,94107,1990-02-28,457-55-5462,340000000000009,2022-11-15,2024-01-15T22:10:05Z,98000.00,
+4,DAVID,LEE,DLEE@CONTOSO.EXAMPLE,+44 20 7946 0958,221B Baker Street,London,,NW1 6XE,1965-01-05,,,2020-01-01,,0.00,UK customer - no SSN
+5,Wei,Zhang,support@contoso.example,,PO Box 991,Boston,MA,02108,2001-12-25,123-45-6789,4111111111111111,2023-06-30,2024-03-03T03:03:03Z,12.5,Shares card with customer 1
