@@ -221,6 +221,8 @@ func (c Conn) openDB(ctx context.Context, readOnly bool) (*sql.DB, error) {
 // OpenSource opens a connection for reading.
 func OpenSource(ctx context.Context, c Conn) (Source, error) {
 	switch c.Type {
+	case config.Parquet:
+		return openParquet(ctx, c.Path)
 	case config.CSV:
 		return openCSV(c.Path)
 	case config.JSON, config.JSONL:

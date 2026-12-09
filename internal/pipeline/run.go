@@ -304,6 +304,48 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 		}
 	}
 
+	if ps, ok := src.(*store.ParquetSource); ok {
+		tbl := cfg.Tables[0]
+		fields, err := ps.Columns(ctx, tbl.Name)
+		if err != nil {
+			return nil, err
+		}
+		cols, drop, dropped, kept, err := plan(tbl, fields, cfg.UnknownColumnPolicy())
+		if err != nil {
+			return nil, err
+		}
+		tr := NewTransformer(eng, cols, drop, tbl.DateAnchor)
+		if tr.NeedsLearning() {
+			if err := ps.Read(ctx, tbl.Name, func(row []any) error { tr.Learn(row); return nil }); err != nil {
+				return nil, err
+			}
+		}
+		patterns := make([]string, len(cols))
+		for i, c := range cols {
+			patterns[i] = c.Pattern
+			if drop[i] {
+				patterns[i] = store.OmitParquetField
+			}
+		}
+		var rows int64
+		total, _ := ps.Count(ctx, tbl.Name)
+		err = ps.Rewrite(ctx, outConn.Path, cfg.Output.IfExists == "replace", opts.DryRun, patterns, func(row []any) []any {
+			rows++
+			if opts.Progress != nil && rows%5000 == 0 {
+				opts.Progress(tbl.Name, rows, total)
+			}
+			return tr.Apply(row)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if opts.Progress != nil {
+			opts.Progress(tbl.Name, rows, total)
+		}
+		rep.Tables = append(rep.Tables, TableReport{Name: tbl.Name, Rows: rows, Output: outConn.Path, Columns: tr.Stats, Dropped: dropped, KeptUnlisted: kept})
+		finish(rep, eng, start)
+		return rep, nil
+	}
 	if js, ok := src.(*store.JSONSource); ok {
 		if err := runJSON(ctx, cfg, js, eng, srcConn, outConn, opts, rep); err != nil {
 			return nil, err

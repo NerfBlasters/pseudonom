@@ -28,6 +28,7 @@ const InPlace = "in_place"
 
 // Endpoint kinds.
 const (
+	Parquet  = "parquet"
 	CSV      = "csv"
 	JSON     = "json"
 	JSONL    = "jsonl"
@@ -37,10 +38,12 @@ const (
 	MSSQL    = "mssql"
 )
 
-var kinds = map[string]bool{CSV: true, JSON: true, JSONL: true, SQLite: true, MySQL: true, Postgres: true, MSSQL: true}
+var kinds = map[string]bool{Parquet: true, CSV: true, JSON: true, JSONL: true, SQLite: true, MySQL: true, Postgres: true, MSSQL: true}
 
 // IsFile reports whether the endpoint kind is a local file.
-func IsFile(kind string) bool { return kind == CSV || kind == JSON || kind == JSONL || kind == SQLite }
+func IsFile(kind string) bool {
+	return kind == Parquet || kind == CSV || kind == JSON || kind == JSONL || kind == SQLite
+}
 
 // IsServer reports whether the endpoint kind is a network database.
 func IsServer(kind string) bool { return kind == MySQL || kind == Postgres || kind == MSSQL }
@@ -72,9 +75,9 @@ type Config struct {
 
 // Endpoint is where data is read from or written to.
 type Endpoint struct {
-	// Type is csv, json, jsonl, sqlite, mysql, postgres or mssql.
+	// Type is parquet, csv, json, jsonl, sqlite, mysql, postgres or mssql.
 	Type string `yaml:"type" json:"type"`
-	// Path is the file for csv, json, jsonl and sqlite endpoints. It may be
+	// Path is the file for parquet, csv, json, jsonl and sqlite endpoints. It may be
 	// overridden by <Env>_PATH or the command line.
 	Path string `yaml:"path,omitempty" json:"path,omitempty"`
 	// Env is the prefix of the environment variables that carry the
@@ -105,7 +108,7 @@ type Options struct {
 	KeyEnv string `yaml:"key_env,omitempty" json:"key_env,omitempty"`
 }
 
-// Table is one table (or the single table of a CSV or JSON file).
+// Table is one table (or the single table of a Parquet, CSV or JSON file).
 type Table struct {
 	Name string `yaml:"name" json:"name"`
 	// DateAnchor lists the columns whose values decide how far this row's
@@ -222,6 +225,11 @@ func (c *Config) Validate() error {
 	}
 	if !kinds[c.Output.Type] {
 		return fmt.Errorf("config: output.type %q is not one of %s", c.Output.Type, kindList())
+	}
+	if c.Source.Type == Parquet || c.Output.Type == Parquet {
+		if c.Source.Type != Parquet || c.Output.Type != Parquet || len(c.Tables) != 1 || c.Output.IfExists == "append" {
+			return fmt.Errorf("Parquet requires one Parquet source and output table with fail or replace policy")
+		}
 	}
 	srcJSON := c.Source.Type == JSON || c.Source.Type == JSONL
 	outJSON := c.Output.Type == JSON || c.Output.Type == JSONL

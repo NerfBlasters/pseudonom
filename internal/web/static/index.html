@@ -156,10 +156,10 @@ async function api(method, path, body) {
 }
 
 const KINDS = [
-  ["csv", "CSV file"], ["json", "JSON / JSON Lines file"], ["sqlite", "SQLite file"],
+  ["parquet", "Parquet file"], ["csv", "CSV file"], ["json", "JSON / JSON Lines file"], ["sqlite", "SQLite file"],
   ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"],
 ];
-const isFile = (k) => ["csv", "json", "jsonl", "sqlite"].includes(k);
+const isFile = (k) => ["parquet", "csv", "json", "jsonl", "sqlite"].includes(k);
 const PORTS = { postgres: "5432", mysql: "3306", mssql: "1433" };
 
 const state = {
@@ -661,7 +661,7 @@ function viewSample() {
 function viewOutput() {
   const o = state.out;
   const json = state.srcKind === "json";
-  const kinds = json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"]]
+  const kinds = state.srcKind === "parquet" ? [["parquet", "Parquet file"]] : json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"]]
     : [["csv", "CSV file(s)"], ["jsonl", "JSON Lines file(s)"], ["json", "JSON file(s)"], ["sqlite", "SQLite file"],
        ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"]];
   if (state.database) kinds.push(["in_place", "This database, in place (no copy)"]);
@@ -671,7 +671,7 @@ function viewOutput() {
   const field = (key, label, type = "text", ph = "") => h("div", {}, h("label", {}, label),
     h("input", { type, value: o[key], placeholder: ph, autocomplete: "off", spellcheck: "false",
       oninput: (e) => { o[key] = e.target.value; }, onchange: buildYAML }));
-  const ext = { csv: ".csv", json: ".json", jsonl: ".jsonl", sqlite: ".sqlite" };
+  const ext = { parquet: ".parquet", csv: ".csv", json: ".json", jsonl: ".jsonl", sqlite: ".sqlite" };
   const job = state.job;
   const report = job && job.report;
   return h("div", {},

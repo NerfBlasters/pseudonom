@@ -292,6 +292,8 @@ func (s *FileSink) Close() error {
 // KindFromPath guesses a file source's type from its extension.
 func KindFromPath(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {
+	case ".parquet":
+		return "parquet"
 	case ".csv", ".tsv", ".txt":
 		return "csv"
 	case ".json":
@@ -307,7 +309,7 @@ func KindFromPath(path string) string {
 // DefaultOutputPath proposes where to write the sanitized copy of a source
 // file: next to it, with ".sanitized" before the extension.
 func DefaultOutputPath(srcPath, outKind string) string {
-	ext := map[string]string{"csv": ".csv", "json": ".json", "jsonl": ".jsonl", "sqlite": ".sqlite"}[outKind]
+	ext := map[string]string{"parquet": ".parquet", "csv": ".csv", "json": ".json", "jsonl": ".jsonl", "sqlite": ".sqlite"}[outKind]
 	if srcPath == "" {
 		return "sanitized" + ext
 	}

@@ -19,8 +19,10 @@ original's **shape** and **relationships**:
 | `4111 1111 1111 1111` | `4111 1156 2359 9655` (same issuer, still passes the Luhn check) |
 | `María O'Brien-Smith` | same length, accent, apostrophe and hyphen |
 
-It reads CSV, JSON / JSON Lines, SQLite, PostgreSQL, MySQL / MariaDB and SQL
+It reads Parquet, CSV, JSON / JSON Lines, SQLite, PostgreSQL, MySQL / MariaDB and SQL
 Server. It is one static binary with no runtime dependencies.
+
+See [Processing Parquet files](docs/parquet.md) for supported schemas, resource limits, privacy measurements and isolation requirements.
 
 ## How it is used
 

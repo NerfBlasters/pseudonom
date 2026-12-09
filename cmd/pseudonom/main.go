@@ -250,8 +250,8 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func cmdScan(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
-	kind := fs.String("type", "", "source type: csv, json, jsonl, sqlite, mysql, postgres or mssql (guessed from --path when omitted)")
-	path := fs.String("path", "", "source file, for csv, json, jsonl and sqlite")
+	kind := fs.String("type", "", "source type: parquet, csv, json, jsonl, sqlite, mysql, postgres or mssql (guessed from --path when omitted)")
+	path := fs.String("path", "", "source file, for parquet, csv, json, jsonl and sqlite")
 	outType := fs.String("output-type", "", "output type to write into the config (default: same as the source)")
 	outPath := fs.String("output-path", "", "output path to write into the config")
 	inPlace := fs.Bool("in-place", false, "write a config that sanitizes the database in place; reads PSEUDONOM_TARGET_* instead of PSEUDONOM_SOURCE_*")
@@ -266,7 +266,7 @@ func cmdScan(ctx context.Context, args []string) error {
 	if *kind == "" {
 		*kind = store.KindFromPath(*path)
 		if *kind == "" {
-			return fmt.Errorf("give --type, or a --path ending in .csv, .json, .jsonl, .sqlite or .db")
+			return fmt.Errorf("give --type, or a --path ending in .parquet, .csv, .json, .jsonl, .sqlite or .db")
 		}
 	}
 	ep := config.Endpoint{Type: *kind, Path: *path}
