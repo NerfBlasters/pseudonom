@@ -95,8 +95,46 @@ Run `pseudonom patterns` for the full list with options.
 | Contact and address | `phone`, `street_address`, `city`, `state`, `postal_code`, `full_address` |
 | Identifiers | `ssn`, `credit_card`, `uuid`, `scramble`, `token` |
 | Network | `ip_address`, `mac_address`, `hostname`, `url` |
-| Values | `date`, `numeric_noise`, `free_text` |
+| Values | `date`, `numeric_noise`, `free_text`, `entities` |
 | Basic | `keep`, `mask`, `fixed`, `null` |
+
+`free_text` handles prose. On its own it finds emails, URLs, IPs, SSNs,
+card numbers, US-style phone numbers and the names in the row's own name
+columns. Three options widen it: `dates: "true"` shifts dates written in the
+text together with the row's date columns, `international_phones: "true"`
+replaces numbers written with a `+` country code, and `ids: "true"` scrambles
+ID-like tokens (six or more characters with at least four digits; this also
+catches some amounts and codes). The options are off by default so existing
+configs keep their output.
+
+When the data already lists what is sensitive in each row, such as an
+annotation column produced by a review or a detection tool, mark that column
+`entities`. Its value is a JSON object (its keys are used), a JSON array of
+strings, or one entry per line or semicolon. Every listed string is replaced
+wherever it occurs in the row's `free_text` columns, the same way each time,
+and the `entities` column gets the same replacements, so it stays consistent
+with the text. A JSON list is decoded and written back: listed strings are
+replaced in its keys and string values however they were escaped, numbers,
+`true`, `false` and `null` are kept, and the result is compact JSON.
+Character offsets stored in it are not updated. Each listed string is replaced by what it looks like: one to four
+capitalized words (a person, place or organization) become a realistic name,
+word by word, so a surname on its own maps like the same surname in a full
+name, and known names map like name columns; emails, URLs, IPs, dates, phone
+numbers and street addresses use their own patterns; identifiers get new
+digits and keep their letters. Anything else in the list, such as a medical
+condition or a job title, is kept so the text still means what it said. Set
+`scramble_unrecognized: "true"` on the `entities` column to scramble those
+too, and the letters of identifiers, at the cost of that meaning. In JSON
+files the list is found next to the text, the way a ZIP code finds its city.
+
+```yaml
+- name: document
+  pattern: free_text
+  options: {dates: "true", international_phones: "true", ids: "true"}
+- name: annotations
+  pattern: entities
+  # options: {scramble_unrecognized: "true"}   # also remove conditions, roles, ...
+```
 
 `scramble` is the general-purpose one: letters become letters of the same
 case, digits become digits, everything else stays. Use it for account
@@ -314,7 +352,7 @@ the run pseudonom:
 1. reads the database's foreign keys and refuses to start if a link would
    break: only one end is being replaced, the two ends use different patterns
    or options, or the pattern depends on the rest of the row (`city`,
-   `postal_code`, `free_text`, `numeric_noise`, and `date` unless
+   `postal_code`, `free_text`, `entities`, `numeric_noise`, and `date` unless
    `consistency: value`);
 2. suspends the affected constraints, because while a parent has its new
    value and a child still has the old one the link is genuinely broken, and
@@ -444,8 +482,10 @@ It follows that:
   together single a person out for someone holding another dataset to match
   against.
 - *Whatever free text still says.* `free_text` replaces emails, phone
-  numbers, SSNs, card numbers, IPs, URLs and the row's own names. Other
-  names in notes pass through.
+  numbers, SSNs, card numbers, IPs, URLs, the row's own names and anything
+  listed in an `entities` column, plus dates, international numbers and IDs
+  when those options are on. Other names, places and organizations in notes
+  pass through.
 
 To reduce these: `null`, `fixed` or `mask` columns nobody needs; use `token`
 or `scramble` where realism does not matter; raise `max_days` and `percent`;
@@ -507,9 +547,17 @@ What to expect on your own data:
   sample of values. Review every column. A column left at `keep` is copied
   as-is.
 - **Free text is best effort.** `free_text` finds emails, URLs, IPs, SSNs,
-  card and phone numbers, and the names in the same row's name columns. It
-  does not find other people's names or addresses written in prose. Use
-  `null` or `mask` for text you cannot risk.
+  card and phone numbers, the names in the same row's name columns, and
+  (when enabled) dates, international phone numbers and ID-like tokens. It
+  does not recognize other people's names, places or organizations in prose
+  unless an `entities` column lists them. Measured on 1,000 synthetic
+  documents with annotated personal data (NVIDIA Privasis-USA), 93% of the
+  annotated strings survived `free_text` alone and 77% with the three
+  options. With the annotations as an `entities` column, 25% survived: almost
+  all of them conditions, roles and descriptions that are kept by design, and
+  about 6% of the names. With `scramble_unrecognized` as well, 0.35% survived,
+  but such text no longer reads naturally. Use `null` or `mask` for text you
+  cannot risk.
 - **Addresses are US-aware.** City and ZIP replacement uses US data. Other
   countries' cities and postal codes keep their length and format but become
   made-up words and codes.
