@@ -32,7 +32,7 @@ type ColStat struct {
 // date anchor: either they do not identify the row or they are dates.
 var anchorExcluded = map[string]bool{
 	engine.Keep: true, engine.Null: true, "fixed": true, "mask": true,
-	"date": true, "date_of_birth": true, "numeric_noise": true, "state": true,
+	"date": true, "date_of_birth": true, "numeric_noise": true, "state": true, "entities": true,
 }
 
 // reportsUnchanged is false for patterns that are meant to leave values alone.
@@ -53,6 +53,19 @@ type Transformer struct {
 type rowRec struct {
 	t   *Transformer
 	row []any
+}
+
+// RoleOptions returns the config options of the column bound to role.
+func (r rowRec) RoleOptions(group, role string) map[string]string {
+	for _, g := range []string{group, ""} {
+		if i, ok := r.t.roles[g][role]; ok {
+			return r.t.cols[i].Options
+		}
+		if group == "" {
+			break
+		}
+	}
+	return nil
 }
 
 func (r rowRec) Role(group, role string) (string, bool) {
@@ -280,6 +293,7 @@ func splitPath(p string) []string {
 }
 
 type rolePath struct {
+	name string
 	segs []string
 }
 
@@ -308,7 +322,7 @@ func NewJSONTransformer(eng *engine.Engine, tbl config.Table, unknown string) *J
 			if t.roles[c.Group] == nil {
 				t.roles[c.Group] = map[string][]rolePath{}
 			}
-			t.roles[c.Group][p.Role] = append(t.roles[c.Group][p.Role], rolePath{splitPath(c.Name)})
+			t.roles[c.Group][p.Role] = append(t.roles[c.Group][p.Role], rolePath{c.Name, splitPath(c.Name)})
 		}
 		if len(tbl.DateAnchor) == 0 && !anchorExcluded[c.Pattern] {
 			t.anchor[c.Name] = true
@@ -343,7 +357,9 @@ type jsonRec struct {
 	leaf *jsonLeaf
 }
 
-func (r jsonRec) Role(group, role string) (string, bool) {
+// nearest returns the path bound to role that shares the longest prefix with
+// the leaf being transformed, and the length of that prefix.
+func (r jsonRec) nearest(group, role string) (rolePath, int, bool) {
 	for _, g := range []string{group, ""} {
 		best, bestLen := -1, -1
 		cands := r.t.roles[g][role]
@@ -357,41 +373,56 @@ func (r jsonRec) Role(group, role string) (string, bool) {
 			}
 		}
 		if best >= 0 {
-			c := cands[best]
-			if bestLen == len(c.segs) && bestLen == len(r.leaf.segs) {
-				return store.Text(r.leaf.value), true
-			}
-			if bestLen >= len(r.leaf.nodes) {
-				bestLen = len(r.leaf.nodes) - 1
-			}
-			node := r.leaf.nodes[bestLen]
-			for _, seg := range c.segs[bestLen:] {
-				switch n := node.(type) {
-				case *store.Object:
-					if seg == "[]" {
-						return "", false
-					}
-					node, _ = n.Get(seg)
-				case []any:
-					if seg != "[]" || len(n) == 0 {
-						return "", false
-					}
-					node = n[0]
-				default:
-					return "", false
-				}
-			}
-			switch node.(type) {
-			case nil, *store.Object, []any:
-				return "", false
-			}
-			return store.Text(node), true
+			return cands[best], bestLen, true
 		}
 		if group == "" {
 			break
 		}
 	}
-	return "", false
+	return rolePath{}, 0, false
+}
+
+// RoleOptions returns the config options of the path bound to role.
+func (r jsonRec) RoleOptions(group, role string) map[string]string {
+	if c, _, ok := r.nearest(group, role); ok {
+		return r.t.cols[c.name].Options
+	}
+	return nil
+}
+
+func (r jsonRec) Role(group, role string) (string, bool) {
+	c, bestLen, found := r.nearest(group, role)
+	if !found {
+		return "", false
+	}
+	if bestLen == len(c.segs) && bestLen == len(r.leaf.segs) {
+		return store.Text(r.leaf.value), true
+	}
+	if bestLen >= len(r.leaf.nodes) {
+		bestLen = len(r.leaf.nodes) - 1
+	}
+	node := r.leaf.nodes[bestLen]
+	for _, seg := range c.segs[bestLen:] {
+		switch n := node.(type) {
+		case *store.Object:
+			if seg == "[]" {
+				return "", false
+			}
+			node, _ = n.Get(seg)
+		case []any:
+			if seg != "[]" || len(n) == 0 {
+				return "", false
+			}
+			node = n[0]
+		default:
+			return "", false
+		}
+	}
+	switch node.(type) {
+	case nil, *store.Object, []any:
+		return "", false
+	}
+	return store.Text(node), true
 }
 
 func collectLeaves(node any, path string, segs []string, nodes []any, out *[]jsonLeaf) {
