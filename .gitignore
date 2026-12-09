@@ -16,3 +16,4 @@ pseudonom-report.json
 # The fabricated examples are the only data files that belong here.
 !/examples/*.csv
 !/examples/*.json
+*.parquet

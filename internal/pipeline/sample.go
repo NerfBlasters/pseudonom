@@ -179,6 +179,7 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 		tr   *Transformer
 		rows [][]any
 	}
+	ps, _ := src.(*store.ParquetSource)
 	var todo []*work
 	res.Tables = make([]SampleTable, len(cfg.Tables))
 	for i, tbl := range cfg.Tables {
@@ -209,6 +210,11 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 			if drop[j] {
 				st.Patterns = append(st.Patterns, Dropped)
 			} else {
+				if ps != nil {
+					if e := ps.CheckParquetValue(j, cols[j].Pattern, nil); e != nil {
+						return nil, e
+					}
+				}
 				st.Patterns = append(st.Patterns, cols[j].Pattern)
 			}
 		}
@@ -236,7 +242,13 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 			// Apply returns the columns the run writes; dropped ones stay nil.
 			after := make([]*string, len(r))
 			for o, v := range w.tr.Apply(r) {
-				after[w.tr.emit[o]] = cell(v)
+				idx := w.tr.emit[o]
+				if ps != nil {
+					if e := ps.CheckParquetValue(idx, w.st.Patterns[idx], v); e != nil {
+						return nil, e
+					}
+				}
+				after[idx] = cell(v)
 			}
 			w.st.After = append(w.st.After, after)
 		}
