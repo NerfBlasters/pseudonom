@@ -3,17 +3,38 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+  schedule:
+    - cron: '23 8 * * 1'
 permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - run: test -z "$(gofmt -l .)"
+      - run: go mod download && go mod verify && git diff --exit-code -- go.mod go.sum
       - run: go vet ./...
-      - run: go test ./...
+      - run: go test -count=1 ./...
       - run: scripts/integration.sh
+      - name: Check the independent Parquet reader and writer
+        run: |
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/arrow"
+          "$RUNNER_TEMP/arrow/bin/pip" install --only-binary=:all: --no-deps --require-hashes -r scripts/pyarrow-ci.txt
+          go build -mod=readonly -o "$RUNNER_TEMP/pseudonom" ./cmd/pseudonom
+          "$RUNNER_TEMP/arrow/bin/python" scripts/parquet-roundtrip.py "$RUNNER_TEMP/pseudonom"
+          "$RUNNER_TEMP/arrow/bin/python" scripts/parquet-cross-format.py "$RUNNER_TEMP/pseudonom"
+      - name: Check for reachable Go vulnerabilities
+        run: |
+          GOBIN="$RUNNER_TEMP/tools" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$RUNNER_TEMP/tools/govulncheck" ./...
