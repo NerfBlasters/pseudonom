@@ -26,6 +26,7 @@ import (
 	pq "github.com/parquet-go/parquet-go"
 	pqsnappy "github.com/parquet-go/parquet-go/compress/snappy"
 	pqzstd "github.com/parquet-go/parquet-go/compress/zstd"
+	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 )
@@ -199,7 +200,19 @@ func advOpenAndRead(t *testing.T, name string, b []byte) error {
 		defer cancel()
 		src, err := OpenParquet(path)
 		if err == nil {
-			err = src.Read(ctx, "", func([]any) error { return nil })
+			// Every way the pipeline reads a file: rows for Parquet output,
+			// converted rows for other outputs, and records for nested files.
+			if src.Nested() {
+				err = src.Records(ctx, 0, func(any) error { return nil })
+			} else {
+				err = src.Read(ctx, "", func([]any) error { return nil })
+				if p, perr := src.Portable(); perr == nil && err == nil {
+					err = p.Read(ctx, "", func([]any) error { return nil })
+				}
+				if err == nil {
+					err = src.Records(ctx, 0, func(any) error { return nil })
+				}
+			}
 			src.Close()
 		}
 		runtime.ReadMemStats(&after)
@@ -537,6 +550,7 @@ func FuzzParquetOpenRead(f *testing.F) {
 	f.Add(advValid(f))
 	f.Add(advValid(f, pq.Compression(&pqsnappy.Codec{})))
 	f.Add(advValid(f, pq.Compression(&pqzstd.Codec{})))
+	f.Add(advNested(f))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		_ = advOpenAndRead(t, "fuzz", b)
 	})
@@ -581,4 +595,27 @@ func TestParquetAdversarialCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled read returned %v, want context.Canceled", err)
 	}
+}
+
+// advNested is a small valid file with a list, a list of structs, a map, a
+// bare repeated field and an INT96 column, as a fuzz seed.
+func advNested(tb testing.TB) []byte {
+	type item struct {
+		K string  `parquet:"k"`
+		V *string `parquet:"v,optional"`
+	}
+	type row struct {
+		Tags  []string          `parquet:"tags,list"`
+		Items []item            `parquet:"items,list"`
+		Attrs map[string]string `parquet:"attrs"`
+		Plain []int64           `parquet:"plain"`
+		At    deprecated.Int96  `parquet:"at"`
+	}
+	v := "x"
+	var buf bytes.Buffer
+	rows := []row{{Tags: []string{"a", "b"}, Items: []item{{K: "k", V: &v}, {K: "j"}}, Attrs: map[string]string{"m": "n"}, Plain: []int64{1, 2}, At: deprecated.Int96{1, 0, 2459000}}, {}}
+	if err := pq.Write(&buf, rows); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
 }

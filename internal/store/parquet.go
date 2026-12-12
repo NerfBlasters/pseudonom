@@ -22,6 +22,12 @@ import (
 var errParquet = errors.New("invalid, oversized or unsupported Parquet input")
 var errStopSample = errors.New("sample complete")
 
+// maxRepeatedValues bounds the list and map elements of one row group.
+var maxRepeatedValues int64 = 1 << 22
+
+// sampleLimit bounds the values a sample keeps in memory.
+var sampleLimit = 16 << 20
+
 type ParquetSource struct {
 	limits  parquetLimits
 	handle  *os.File
@@ -29,6 +35,11 @@ type ParquetSource struct {
 	name    string
 	leaves  []pq.LeafColumn
 	current pq.Row // valid only during the synchronous Read callback
+	// nested is set when a field repeats (lists, maps); such a file is read
+	// as records (see Records). int96 is set for legacy INT96 timestamps.
+	// Neither can be rewritten as Parquet.
+	nested, int96 bool
+	tree          *pnode
 }
 
 // OpenParquet opens one local file for repeated synchronous row scans.
@@ -70,7 +81,10 @@ func openParquet(ctx context.Context, path string) (s *ParquetSource, err error)
 		leaf.Path = path
 		name := strings.Join(path, ".")
 		if leaf.MaxRepetitionLevel != 0 {
-			return nil, errors.New("repeated Parquet fields are unsupported")
+			s.nested = true
+		}
+		if leaf.Node.Type().Kind() == pq.Int96 {
+			s.int96 = true
 		}
 		if lt := leaf.Node.Type().LogicalType(); lt != nil {
 			if _, ts := lt.Value.(*format.TimestampType); ts {
@@ -84,6 +98,11 @@ func openParquet(ctx context.Context, path string) (s *ParquetSource, err error)
 		}
 		names[name] = true
 		s.leaves = append(s.leaves, leaf)
+	}
+	if s.nested {
+		if s.tree, err = buildRecordTree(pf.Metadata().Schema); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -153,7 +172,7 @@ func inspectParquet(ctx context.Context, f *os.File, size int64, l parquetLimits
 			return nil, errParquet
 		}
 		rows += g.NumRows
-		var groupBytes int64
+		var groupBytes, repeatedValues int64
 		for i, c := range g.Columns {
 			if !validIndex(c.ColumnIndexOffset, c.ColumnIndexLength, start) || !validIndex(c.OffsetIndexOffset, c.OffsetIndexLength, start) {
 				return nil, errors.New("invalid Parquet index range")
@@ -172,13 +191,20 @@ func inspectParquet(ctx context.Context, f *os.File, size int64, l parquetLimits
 			if c.CryptoMetadata.Value != nil || len(c.EncryptedColumnMetadata) > 0 {
 				return nil, errors.New("encrypted Parquet is unsupported")
 			}
-			if off < 4 || off > start || d.DataPageOffset < off || d.DataPageOffset > start || d.TotalCompressedSize < 0 || d.TotalCompressedSize > start-off || d.TotalUncompressedSize < 0 || d.NumValues != g.NumRows {
+			if off < 4 || off > start || d.DataPageOffset < off || d.DataPageOffset > start || d.TotalCompressedSize < 0 || d.TotalCompressedSize > start-off || d.TotalUncompressedSize < 0 || (!leaves[i].repeated && d.NumValues != g.NumRows) || (leaves[i].repeated && d.NumValues < g.NumRows) {
 				return nil, errParquet
 			}
 			if d.TotalUncompressedSize > 128<<20 {
 				return nil, errors.New("Parquet column chunk exceeds 128 MiB")
 			}
-			if e := inspectPages(ctx, f, d, off, scratch, &pageBudget, l.pageBytes); e != nil {
+			// The reader materializes a whole row, and one row can hold every
+			// element of its row group's lists; bound them before reading.
+			if leaves[i].repeated {
+				if repeatedValues += d.NumValues; repeatedValues > maxRepeatedValues {
+					return nil, errors.New("Parquet row group holds too many list or map elements")
+				}
+			}
+			if e := inspectPages(ctx, f, d, off, scratch, &pageBudget, l.pageBytes, leaves[i].repeated); e != nil {
 				return nil, e
 			}
 			groupBytes += d.TotalUncompressedSize
@@ -218,6 +244,9 @@ func (s *ParquetSource) Tables(context.Context) ([]string, error)     { return [
 func (s *ParquetSource) Count(context.Context, string) (int64, error) { return s.file.NumRows(), nil }
 func (s *ParquetSource) Close() error                                 { return s.handle.Close() }
 func (s *ParquetSource) Columns(context.Context, string) ([]Column, error) {
+	if s.nested {
+		return s.recordColumns(), nil
+	}
 	cols := make([]Column, len(s.leaves))
 	for i, l := range s.leaves {
 		cols[i] = Column{Name: strings.Join(l.Path, "."), Type: l.Node.Type().String(), Nullable: l.MaxDefinitionLevel > 0}
@@ -225,6 +254,9 @@ func (s *ParquetSource) Columns(context.Context, string) ([]Column, error) {
 	return cols, nil
 }
 func (s *ParquetSource) Sample(ctx context.Context, t string, n int) ([][]any, error) {
+	if s.nested {
+		return sampleRecords(ctx, s.recordColumns(), s.Records, n)
+	}
 	var out [][]any
 	var sampleBytes int
 	if n <= 0 {
@@ -241,7 +273,7 @@ func (s *ParquetSource) Sample(ctx context.Context, t string, n int) ([][]any, e
 				sampleBytes += 16
 			}
 		}
-		if sampleBytes > 16<<20 {
+		if sampleBytes > sampleLimit {
 			return errStopSample
 		}
 		out = append(out, row)
@@ -256,6 +288,9 @@ func (s *ParquetSource) Sample(ctx context.Context, t string, n int) ([][]any, e
 	return out, err
 }
 func (s *ParquetSource) Read(ctx context.Context, _ string, fn func([]any) error) (err error) {
+	if s.nested {
+		return errors.New("a Parquet file with lists or maps is read record by record, not row by row")
+	}
 	defer func() {
 		s.current = nil
 		if recover() != nil {
@@ -329,6 +364,12 @@ func (s *ParquetSource) readGroup(ctx context.Context, g pq.RowGroup, fn func([]
 					row[i] = float64(v.Float())
 				case pq.Double:
 					row[i] = v.Double()
+				case pq.Int96:
+					ts, ok := int96Time(v.Int96())
+					if !ok {
+						return errParquet
+					}
+					row[i] = ts
 				default:
 					return errParquet
 				}
@@ -386,15 +427,16 @@ func timestampValue(ts *format.TimestampType, raw int64) time.Time {
 }
 
 type parquetLeaf struct {
-	kind format.Type
-	path []string
+	kind     format.Type
+	path     []string
+	repeated bool // the leaf or an ancestor repeats
 }
 
 func parquetLeaves(schema []format.SchemaElement) ([]parquetLeaf, error) {
 	var leaves []parquetLeaf
 	pos := 0
-	var walk func([]string, int) error
-	walk = func(parent []string, depth int) error {
+	var walk func([]string, int, bool) error
+	walk = func(parent []string, depth int, repeated bool) error {
 		if depth > 16 || pos >= len(schema) {
 			return errParquet
 		}
@@ -410,7 +452,7 @@ func parquetLeaves(schema []format.SchemaElement) ([]parquetLeaf, error) {
 			}
 			switch node.RepetitionType.V {
 			case format.Repeated:
-				return errors.New("repeated Parquet fields are unsupported")
+				repeated = true
 			case format.Required, format.Optional:
 			default:
 				return errParquet
@@ -421,8 +463,8 @@ func parquetLeaves(schema []format.SchemaElement) ([]parquetLeaf, error) {
 			if depth == 1 || node.NumChildren.V != 0 || node.Type.V < format.Boolean || node.Type.V > format.FixedLenByteArray || node.TypeLength.V < 0 || node.TypeLength.V > 1<<20 {
 				return errParquet
 			}
-			if node.Type.V == format.Int96 {
-				return errors.New("legacy INT96 timestamps are unsupported")
+			if node.Type.V == format.Int96 && (node.LogicalType.Value != nil || node.ConvertedType.Valid) {
+				return errParquet
 			}
 			if node.Type.V == format.FixedLenByteArray && node.TypeLength.V < 1 {
 				return errParquet
@@ -473,24 +515,39 @@ func parquetLeaves(schema []format.SchemaElement) ([]parquetLeaf, error) {
 			default:
 				return errors.New("unsupported Parquet logical type")
 			}
-			leaves = append(leaves, parquetLeaf{node.Type.V, path})
+			leaves = append(leaves, parquetLeaf{node.Type.V, path, repeated})
 			return nil
-		}
-		if node.LogicalType.Value != nil {
-			return errors.New("unsupported annotated Parquet group")
 		}
 		n := int(node.NumChildren.V)
 		if n < 1 || n > 256 {
 			return errParquet
 		}
+		// LIST and MAP annotate a group that holds exactly one repeated
+		// group or field; the record reader checks the layout.
+		switch node.LogicalType.Value.(type) {
+		case nil:
+		case *format.ListType, *format.MapType:
+			if n != 1 || depth == 1 {
+				return errors.New("unsupported Parquet list or map layout")
+			}
+		default:
+			return errors.New("unsupported annotated Parquet group")
+		}
+		if node.ConvertedType.Valid {
+			switch node.ConvertedType.V {
+			case deprecated.List, deprecated.Map, deprecated.MapKeyValue:
+			default:
+				return errors.New("unsupported annotated Parquet group")
+			}
+		}
 		for range n {
-			if err := walk(path, depth+1); err != nil {
+			if err := walk(path, depth+1, repeated); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := walk(nil, 1); err != nil {
+	if err := walk(nil, 1, false); err != nil {
 		return nil, err
 	}
 	if pos != len(schema) {

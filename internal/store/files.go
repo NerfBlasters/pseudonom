@@ -162,6 +162,23 @@ func Text(v any) string {
 	return fmt.Sprint(v)
 }
 
+// typedText is Text, using the column type to tell a timestamp that falls
+// on midnight from a date, and a wall-clock timestamp from an instant.
+func typedText(v any, colType string) string {
+	t, ok := v.(time.Time)
+	if !ok {
+		return Text(v)
+	}
+	ct := strings.ToUpper(colType)
+	switch {
+	case ct == NaiveTimestamp:
+		return t.Format("2006-01-02T15:04:05.999999999")
+	case ct != "DATE" && (strings.Contains(ct, "TIMESTAMP") || strings.Contains(ct, "DATETIME")):
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return Text(v)
+}
+
 // FileSink writes each table to a CSV, JSON or JSON Lines file.
 type FileSink struct {
 	Kind  string // csv, json or jsonl
@@ -229,7 +246,7 @@ func (s *FileSink) Begin(_ context.Context, table string, cols []Column, _ []str
 func (s *FileSink) Write(row []any) error {
 	if s.Kind == "csv" {
 		for i, v := range row {
-			s.strs[i] = Text(v)
+			s.strs[i] = typedText(v, s.cols[i].Type)
 		}
 		return s.cw.Write(s.strs)
 	}
@@ -238,7 +255,7 @@ func (s *FileSink) Write(row []any) error {
 		obj.Keys[i] = s.cols[i].Name
 		switch t := v.(type) {
 		case []byte, time.Time:
-			obj.Vals[i] = Text(t)
+			obj.Vals[i] = typedText(t, s.cols[i].Type)
 		default:
 			obj.Vals[i] = v
 		}

@@ -104,7 +104,7 @@ func Sample(ctx context.Context, src store.Source, cfg *config.Config, eng *engi
 		return "", fmt.Errorf("table %s is in the config but not in the source", name)
 	}
 
-	if js, ok := src.(*store.JSONSource); ok {
+	if js, ok := store.AsRecords(src); ok {
 		if len(cfg.Tables) != 1 {
 			return nil, fmt.Errorf("a JSON source holds one table; the config lists %d", len(cfg.Tables))
 		}

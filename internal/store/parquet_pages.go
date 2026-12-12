@@ -63,7 +63,7 @@ func (c checkedCodec) Decode(dst, src []byte) ([]byte, error) {
 	return nil, errParquet
 }
 
-func inspectPages(ctx context.Context, f *os.File, d format.ColumnMetaData, off int64, scratch []byte, budget *int, limit int64) error {
+func inspectPages(ctx context.Context, f *os.File, d format.ColumnMetaData, off int64, scratch []byte, budget *int, limit int64, repeated bool) error {
 	switch d.Codec {
 	case format.Uncompressed, format.Gzip, format.Snappy, format.Zstd:
 	default:
@@ -128,7 +128,8 @@ func inspectPages(ctx context.Context, f *os.File, d format.ColumnMetaData, off 
 			p := h.DataPageHeaderV2.V
 			n = p.NumValues
 			levels := int64(p.DefinitionLevelsByteLength) + int64(p.RepetitionLevelsByteLength)
-			if !h.DataPageHeaderV2.Valid || p.NumRows != n || p.NumNulls < 0 || p.NumNulls > n || p.DefinitionLevelsByteLength < 0 || p.RepetitionLevelsByteLength < 0 || levels > int64(min(h.CompressedPageSize, h.UncompressedPageSize)) {
+			// A page of a repeated column holds at least one value per row.
+			if !h.DataPageHeaderV2.Valid || (!repeated && p.NumRows != n) || p.NumRows < 0 || p.NumRows > n || p.NumNulls < 0 || p.NumNulls > n || p.DefinitionLevelsByteLength < 0 || p.RepetitionLevelsByteLength < 0 || levels > int64(min(h.CompressedPageSize, h.UncompressedPageSize)) {
 				return errParquet
 			}
 			values += int64(n)
