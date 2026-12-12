@@ -12,7 +12,7 @@ cleanup
 
 docker run -d --name psn-pg -e POSTGRES_PASSWORD=$PG_PW -p 127.0.0.1:55432:5432 postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6 >/dev/null
 docker run -d --name psn-my -e MARIADB_ROOT_PASSWORD=$MY_PW -p 127.0.0.1:53306:3306 mariadb:11@sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24 >/dev/null
-docker run -d --name psn-ms -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MS_PW" -p 127.0.0.1:51433:1433 mcr.microsoft.com/mssql/server:2022-latest@sha256:f30bcdd9ede0bc9edcea5423ce88a9aa1d67dd9ff91d0fd69b137a902b27acbb >/dev/null
+docker run -d --name psn-ms -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MS_PW" -p 127.0.0.1:51433:1433 mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff >/dev/null
 
 echo "waiting for the servers to accept connections..."
 for _ in $(seq 60); do
