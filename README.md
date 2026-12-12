@@ -40,12 +40,23 @@ See [Processing Parquet files](docs/parquet.md) for supported schemas, resource 
    environment variables.
 
 ```bash
-go install github.com/NerfBlasters/pseudonom/cmd/pseudonom@latest
+go install ./cmd/pseudonom
 
 pseudonom ui                                   # configure, preview, export
 pseudonom run -c pseudonom.yaml                # apply
 pseudonom scan --path customers.csv > pseudonom.yaml   # or: a suggested config without the GUI
 ```
+
+The command above builds from a checkout. For a release, use the exact tag
+from the [release page](https://github.com/NerfBlasters/pseudonom/releases)
+in the install command. For example, once `v0.1.0` is published:
+
+```bash
+go install github.com/NerfBlasters/pseudonom/cmd/pseudonom@v0.1.0
+pseudonom version
+```
+
+[Release preparation and binary verification](docs/releases.md) · [Security reporting](SECURITY.md)
 
 Try it on the fabricated example data in this repository:
 

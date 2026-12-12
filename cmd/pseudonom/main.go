@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"text/tabwriter"
 
@@ -21,7 +22,18 @@ import (
 	"github.com/NerfBlasters/pseudonom/internal/web"
 )
 
-var version = "dev"
+// A packaged binary sets version at link time. Versioned go installs
+// carry the resolved module version in their Go build information.
+var version string
+
+func init() {
+	if version == "" {
+		version = "dev"
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			version = info.Main.Version
+		}
+	}
+}
 
 const usage = `pseudonom - replace personal data with realistic, consistent stand-ins
 
