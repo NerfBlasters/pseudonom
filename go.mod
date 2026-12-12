@@ -3,7 +3,7 @@ module github.com/NerfBlasters/pseudonom
 go 1.27.5
 
 require (
-	github.com/go-sql-driver/mysql v1.10.1
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/klauspost/compress v1.20.5
 	github.com/microsoft/go-mssqldb v1.11.2
