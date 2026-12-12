@@ -10,7 +10,7 @@ require (
 	github.com/parquet-go/parquet-go v0.33.1
 	golang.org/x/sys v0.49.0
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.62.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
