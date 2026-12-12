@@ -28,34 +28,62 @@ func (o *Object) Get(key string) (any, bool) {
 	return nil, false
 }
 
+func ambiguousRecordKey(key string) bool {
+	return key == "" || strings.Contains(key, ".") || strings.Contains(key, "[]")
+}
+
 // DecodeJSON reads one JSON value. Objects become *Object, arrays []any,
 // numbers json.Number (so they are written back digit for digit).
 func DecodeJSON(dec *json.Decoder) (any, error) {
+	return decodeDepth(dec, 0)
+}
+
+// maxJSONDepth bounds nesting: each level is a stack frame, and a file of
+// nothing but "[" would otherwise exhaust the stack and crash the process.
+const maxJSONDepth = 512
+
+func decodeDepth(dec *json.Decoder, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	return decodeFrom(dec, tok)
+	value, err := decodeFrom(dec, tok, depth)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return value, err
 }
 
-func decodeFrom(dec *json.Decoder, tok json.Token) (any, error) {
+func decodeFrom(dec *json.Decoder, tok json.Token, depth int) (any, error) {
 	d, ok := tok.(json.Delim)
 	if !ok {
 		return tok, nil
 	}
+	if depth >= maxJSONDepth {
+		return nil, fmt.Errorf("JSON is nested more than %d levels deep", maxJSONDepth)
+	}
 	switch d {
 	case '{':
 		obj := &Object{}
+		seen := make(map[string]struct{})
 		for dec.More() {
 			kt, err := dec.Token()
 			if err != nil {
 				return nil, err
 			}
-			v, err := DecodeJSON(dec)
+			key := kt.(string)
+			if ambiguousRecordKey(key) {
+				return nil, fmt.Errorf("JSON object key is empty or contains a reserved path marker")
+			}
+			if _, duplicate := seen[key]; duplicate {
+				return nil, fmt.Errorf("duplicate JSON object key")
+			}
+			seen[key] = struct{}{}
+			v, err := decodeDepth(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			obj.Keys = append(obj.Keys, kt.(string))
+			obj.Keys = append(obj.Keys, key)
 			obj.Vals = append(obj.Vals, v)
 		}
 		_, err := dec.Token()
@@ -63,7 +91,7 @@ func decodeFrom(dec *json.Decoder, tok json.Token) (any, error) {
 	case '[':
 		arr := []any{}
 		for dec.More() {
-			v, err := DecodeJSON(dec)
+			v, err := decodeDepth(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -190,6 +218,17 @@ func (s *JSONSource) Records(ctx context.Context, limit int, fn func(rec any) er
 	}
 	for n := 0; limit <= 0 || n < limit; n++ {
 		if s.Array && !dec.More() {
+			if limit > 0 {
+				return nil
+			}
+			// A full pass must see the closing bracket and then the end of
+			// the file: a truncated array or a second document is an error.
+			if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+				return fmt.Errorf("the JSON array is not closed")
+			}
+			if _, err := dec.Token(); err != io.EOF {
+				return fmt.Errorf("there is more data after the JSON array")
+			}
 			return nil
 		}
 		rec, err := DecodeJSON(dec)
@@ -201,6 +240,11 @@ func (s *JSONSource) Records(ctx context.Context, limit int, fn func(rec any) er
 		}
 		if n%1024 == 0 && ctx.Err() != nil {
 			return ctx.Err()
+		}
+		switch rec.(type) {
+		case *Object, []any:
+		default:
+			return fmt.Errorf("record %d: scalar JSON records have no configurable field path", n+1)
 		}
 		if err := fn(rec); err != nil {
 			return err

@@ -18,6 +18,10 @@ import (
 
 var errParquetType = errors.New("transformation is incompatible with the Parquet field type")
 
+// ErrParquetNotRewritable refuses Parquet to Parquet for files the rewriter
+// cannot reproduce exactly.
+var ErrParquetNotRewritable = errors.New("a Parquet file with lists, maps or INT96 timestamps can be written to any other output, but not rewritten as Parquet")
+
 // Rewrite processes one source row per callback. Kept values retain their
 // original Parquet representation, including definition levels and float bits.
 func (s *ParquetSource) Rewrite(ctx context.Context, path string, replace, dry bool, patterns []string, apply func([]any) []any) (err error) {
@@ -26,6 +30,9 @@ func (s *ParquetSource) Rewrite(ctx context.Context, path string, replace, dry b
 			err = errParquet
 		}
 	}()
+	if s.nested || s.int96 {
+		return ErrParquetNotRewritable
+	}
 	if len(patterns) != len(s.leaves) {
 		return errors.New("Parquet column projection is unsupported")
 	}

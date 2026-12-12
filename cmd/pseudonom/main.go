@@ -164,6 +164,11 @@ func cmdRun(ctx context.Context, args []string) error {
 			return os.Getenv(k)
 		}
 	}
+	if *reportPath != "" {
+		if err := pipeline.CheckReportPath(*reportPath, *cfgPath, cfg, getenv); err != nil {
+			return err
+		}
+	}
 	opts := pipeline.Options{Getenv: getenv, DryRun: *dryRun, ConfirmDatabase: *confirm, Force: *force}
 	if !*quiet {
 		opts.Progress = func(table string, rows, total int64) {
@@ -185,7 +190,13 @@ func cmdRun(ctx context.Context, args []string) error {
 		return err
 	}
 	if *reportPath != "" {
-		b, _ := json.MarshalIndent(rep, "", "  ")
+		if err := pipeline.CheckReportPath(*reportPath, *cfgPath, cfg, getenv); err != nil {
+			return err
+		}
+		b, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
 		if err := os.WriteFile(*reportPath, append(b, '\n'), 0o644); err != nil {
 			return err
 		}

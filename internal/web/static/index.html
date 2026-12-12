@@ -298,7 +298,7 @@ async function loadTable(name) {
     t.included = true; t.date_anchor = imp.date_anchor || [];
     for (const c of t.columns) {
       const ic = imp.columns.find((x) => x.name === c.name);
-      if (ic) { c.pattern = ic.pattern; c.group = ic.group || ""; c.options = ic.options || {}; }
+      if (ic) { c.pattern = ic.pattern; c.group = ic.group || ""; c.options = ic.options || {}; c.parquet_type = ic.parquet_type || ""; }
     }
   }
   state.tables[name] = t;
@@ -312,6 +312,7 @@ function tableConfig(t) {
     if (c.group) col.group = c.group;
     const opts = Object.fromEntries(Object.entries(c.options || {}).filter(([, v]) => v !== ""));
     if (Object.keys(opts).length) col.options = opts;
+    if (c.parquet_type) col.parquet_type = c.parquet_type;
     return col;
   }) };
   if (t.date_anchor && t.date_anchor.length) out.date_anchor = t.date_anchor;
@@ -661,9 +662,13 @@ function viewSample() {
 function viewOutput() {
   const o = state.out;
   const json = state.srcKind === "json";
-  const kinds = state.srcKind === "parquet" ? [["parquet", "Parquet file"]] : json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"]]
-    : [["csv", "CSV file(s)"], ["jsonl", "JSON Lines file(s)"], ["json", "JSON file(s)"], ["sqlite", "SQLite file"],
-       ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"]];
+  // A JSON source keeps its tree in a JSON output; any other output gets
+  // one row per record, with nested keys joined by "." and arrays as JSON text.
+  const tables = [["csv", "CSV file(s)"], ["parquet", "Parquet file(s)"], ["sqlite", "SQLite file"],
+    ["postgres", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["mssql", "SQL Server"]];
+  const kinds = json ? [["json", "JSON file (one array)"], ["jsonl", "JSON Lines file"], ...tables]
+    : [tables[0], ["jsonl", "JSON Lines file(s)"], ["json", "JSON file(s)"], ...tables.slice(1)];
+  if (state.srcKind === "parquet") kinds.unshift(...kinds.splice(kinds.findIndex(([k]) => k === "parquet"), 1));
   if (state.database) kinds.push(["in_place", "This database, in place (no copy)"]);
   const inPlace = o.type === "in_place";
   const included = Object.values(state.tables).filter((t) => t.included);
@@ -685,6 +690,7 @@ function viewOutput() {
         h("div", {}, h("label", {}, "Output type"),
           h("select", { onchange: (e) => {
             const old = ext[o.type]; o.type = e.target.value;
+            if (o.type === "parquet" && o.if_exists === "append") o.if_exists = "fail";
             if (isFile(o.type) && old && o.path.endsWith(old)) o.path = o.path.slice(0, -old.length) + ext[o.type];
             buildYAML();
           } }, kinds.map(([k, label]) => h("option", { value: k, selected: k === o.type }, label)))),
@@ -694,7 +700,7 @@ function viewOutput() {
               h("option", { value: k, selected: k === state.unknownTable }, l)))) :
         h("div", {}, h("label", {}, "If the output already exists"),
           h("select", { onchange: (e) => { o.if_exists = e.target.value; buildYAML(); } },
-            [["fail", "Stop (safe default)"], ["replace", "Replace it"], ["append", "Append (databases)"]].map(([k, l]) =>
+            [["fail", "Stop (safe default)"], ["replace", "Replace it"], ...(o.type === "parquet" ? [] : [["append", "Append (databases)"]])].map(([k, l]) =>
               h("option", { value: k, selected: k === o.if_exists }, l)))),
         h("div", {}, h("label", { title: "What a pipeline run does when the source has gained a column this config does not mention" }, "If a new column appears later"),
           h("select", { onchange: (e) => { state.unknown = e.target.value; buildYAML(); } },

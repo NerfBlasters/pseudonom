@@ -3,12 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	mssql "github.com/microsoft/go-mssqldb"
+	"modernc.org/sqlite"
 
 	"github.com/NerfBlasters/pseudonom/internal/config"
 )
@@ -97,6 +106,13 @@ func columnsOf(rows *sql.Rows) ([]Column, error) {
 	cols := make([]Column, len(types))
 	for i, t := range types {
 		cols[i] = Column{Name: t.Name(), Type: t.DatabaseTypeName()}
+		// An exact numeric keeps its precision and scale, so an output
+		// that declares types (Parquet) can hold every value exactly.
+		if up := strings.ToUpper(cols[i].Type); (strings.Contains(up, "DEC") || strings.Contains(up, "NUMERIC")) && !strings.Contains(up, "(") {
+			if p, sc, ok := t.DecimalSize(); ok && p > 0 && p <= 76 && sc >= 0 && sc <= p {
+				cols[i].Type += fmt.Sprintf("(%d,%d)", p, sc)
+			}
+		}
 		if n, ok := t.Length(); ok && n > 0 && n < 1<<30 {
 			cols[i].MaxLen = n
 		}
@@ -237,6 +253,9 @@ type SQLSink struct {
 	cols    []Column
 	indexes []string
 	perStmt int
+	// numeric marks SQLite columns whose affinity turns text that looks
+	// like a number into an INTEGER or REAL.
+	numeric []bool
 	// jsonDecls, on SQL Server, holds each column's declared type when rows
 	// can be sent as one JSON parameter; see mssql_json.go.
 	jsonDecls []string
@@ -261,6 +280,8 @@ func OpenSQLSink(ctx context.Context, c Conn, ifExists string) (*SQLSink, error)
 	return &SQLSink{db: db, conn: conn, d: dialects[c.Type], c: c, ifExists: ifExists}, nil
 }
 
+var precisionOf = regexp.MustCompile(`\(\s*(\d+)`)
+
 func sqliteType(t string) string {
 	t = strings.ToUpper(t)
 	switch {
@@ -269,6 +290,13 @@ func sqliteType(t string) string {
 	case strings.Contains(t, "FLOAT") || strings.Contains(t, "DOUBLE") || strings.Contains(t, "REAL"):
 		return "REAL"
 	case strings.Contains(t, "DEC") || strings.Contains(t, "NUMERIC") || strings.Contains(t, "MONEY"):
+		// SQLite turns a number with more than 15 significant digits into
+		// a float; only a TEXT column keeps it exactly.
+		if m := precisionOf.FindStringSubmatch(t); m != nil {
+			if p, _ := strconv.Atoi(m[1]); p > 15 {
+				return "TEXT"
+			}
+		}
 		return "NUMERIC"
 	case isBinaryType(t):
 		return "BLOB"
@@ -285,7 +313,7 @@ func (s *SQLSink) exists(table string) bool {
 	return true
 }
 
-func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []string) error {
+func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []string) (err error) {
 	s.ctx, s.table, s.cols, s.indexes, s.rows = ctx, table, cols, nil, 0
 	name := s.d.table(table)
 	if !s.exists(table) {
@@ -318,6 +346,12 @@ func (s *SQLSink) Begin(ctx context.Context, table string, cols []Column, ddl []
 			}
 		default:
 			return fmt.Errorf("output table %s already holds %d rows: set output.if_exists to replace or append to write into it", table, n)
+		}
+	}
+	s.numeric = nil
+	if s.d.kind == config.SQLite {
+		if s.numeric, err = s.sqliteNumeric(ctx, table); err != nil {
+			return err
 		}
 	}
 	if s.d.kind == config.MSSQL {
@@ -433,13 +467,115 @@ func (s *SQLSink) insertParams() error {
 		b.WriteByte(')')
 	}
 	if _, err := s.tx.ExecContext(s.ctx, b.String(), s.buf...); err != nil {
-		return fmt.Errorf("writing to %s: %w", s.table, s.c.redact(err))
+		return refused(s.table, s.c.redact(err))
 	}
 	return nil
 }
 
+// refused reports that the database rejected rows it was given. The
+// database's own message is withheld: servers quote the value they refused
+// ("invalid input syntax for type uuid", "The duplicate key value is (...)",
+// "Truncated value: '...'"), a trigger can say anything, and a value must
+// never reach a log. The error code and the names of the constraint, table
+// and column, which are schema rather than data, are kept.
+func refused(table string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var detail []string
+	var pe *pgconn.PgError
+	var me *mysql.MySQLError
+	var se mssql.Error
+	var le *sqlite.Error
+	var ne net.Error
+	switch {
+	case errors.As(err, &pe):
+		detail = append(detail, "SQLSTATE "+pe.Code)
+		for _, kv := range [][2]string{{"constraint", pe.ConstraintName}, {"table", pe.TableName}, {"column", pe.ColumnName}} {
+			if kv[1] != "" {
+				detail = append(detail, kv[0]+" "+kv[1])
+			}
+		}
+	case errors.As(err, &me):
+		detail = append(detail, fmt.Sprintf("MySQL error %d", me.Number))
+	case errors.As(err, &se):
+		detail = append(detail, fmt.Sprintf("SQL Server error %d", se.Number))
+	case errors.As(err, &le):
+		detail = append(detail, fmt.Sprintf("SQLite error %d", le.Code()))
+	case errors.As(err, &ne):
+		return fmt.Errorf("writing to %s: the connection failed: %w", table, err)
+	}
+	msg := "writing to " + table + ": the database refused the rows"
+	if len(detail) > 0 {
+		msg += " (" + strings.Join(detail, ", ") + ")"
+	}
+	return errors.New(msg + "; its own message is not shown because it can quote the values")
+}
+
+// sqliteNumeric reports, for each output column, whether its declared type
+// gives it INTEGER, REAL or NUMERIC affinity (SQLite's rules, section 3.1 of
+// "Datatypes In SQLite").
+func (s *SQLSink) sqliteNumeric(ctx context.Context, table string) ([]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, "SELECT name, type FROM pragma_table_info(?)", table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	decl := map[string]string{}
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			return nil, err
+		}
+		// SQLite matches identifiers without regard to ASCII case.
+		decl[strings.ToLower(name)] = strings.ToUpper(typ)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]bool, len(s.cols))
+	for i, c := range s.cols {
+		t := decl[strings.ToLower(c.Name)]
+		out[i] = !(strings.Contains(t, "CHAR") || strings.Contains(t, "CLOB") || strings.Contains(t, "TEXT") ||
+			strings.Contains(t, "BLOB") || t == "") || strings.Contains(t, "INT")
+	}
+	return out, nil
+}
+
+var exactNumber = regexp.MustCompile(`^[+-]?0*([0-9]*)(?:\.([0-9]*?)0*)?$`)
+
+// roundedBySQLite reports whether SQLite would store text as a float that no
+// longer holds every digit: more than 15 significant digits.
+func roundedBySQLite(v string) bool {
+	if len(v) < 16 {
+		return false
+	}
+	m := exactNumber.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	digits := strings.TrimLeft(m[1]+m[2], "0")
+	return len(digits) > 15
+}
+
 func (s *SQLSink) Write(row []any) error {
 	for i, v := range row {
+		if n, ok := v.(json.Number); ok {
+			v = string(n)
+		}
+		if f, ok := v.(float64); ok && s.d.kind != config.Postgres && (math.IsNaN(f) || math.IsInf(f, 0)) {
+			// SQLite would store NULL; MySQL and SQL Server refuse it.
+			return fmt.Errorf("column %s: NaN and infinity cannot be stored in this database", s.cols[i].Name)
+		}
+		if f, ok := v.(float32); ok && s.d.kind != config.Postgres && (math.IsNaN(float64(f)) || math.IsInf(float64(f), 0)) {
+			return fmt.Errorf("column %s: NaN and infinity cannot be stored in this database", s.cols[i].Name)
+		}
+		if t, ok := v.(string); ok && s.numeric != nil && s.numeric[i] && roundedBySQLite(t) {
+			return fmt.Errorf("column %s: SQLite would round an exact number with more than 15 digits in a column of this type; declare the column TEXT", s.cols[i].Name)
+		}
 		if t, ok := v.(time.Time); ok && s.d.kind == config.SQLite {
 			v = timeText(t, s.cols[i].Type)
 		}
@@ -459,7 +595,7 @@ func (s *SQLSink) Write(row []any) error {
 	}
 	if s.pending >= 20000 {
 		if err := s.tx.Commit(); err != nil {
-			return s.c.redact(err)
+			return refused(s.table, err)
 		}
 		tx, err := s.conn.BeginTx(s.ctx, nil)
 		if err != nil {
@@ -474,9 +610,9 @@ func (s *SQLSink) End() error {
 	if s.tx == nil {
 		return nil
 	}
-	err := s.flush()
+	err := s.flush() // already reported through refused
 	if err == nil {
-		err = s.tx.Commit()
+		err = refused(s.table, s.tx.Commit())
 	} else {
 		s.tx.Rollback()
 	}
@@ -485,7 +621,7 @@ func (s *SQLSink) End() error {
 		s.conn.ExecContext(s.ctx, "SET IDENTITY_INSERT "+s.d.table(s.table)+" OFF")
 	}
 	if err != nil {
-		return s.c.redact(err)
+		return err
 	}
 	for _, q := range s.indexes {
 		if _, err := s.conn.ExecContext(s.ctx, q); err != nil {

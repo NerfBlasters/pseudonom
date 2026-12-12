@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,6 +186,12 @@ func (nullSink) End() error                                                    {
 func (nullSink) Close() error                                                  { return nil }
 
 func samePath(a, b string) bool {
+	// A hard link or a second path to the same file is the same file.
+	if sa, err := os.Stat(a); err == nil {
+		if sb, err := os.Stat(b); err == nil {
+			return os.SameFile(sa, sb)
+		}
+	}
 	aa, err1 := filepath.Abs(a)
 	bb, err2 := filepath.Abs(b)
 	if err1 != nil || err2 != nil {
@@ -196,7 +203,15 @@ func samePath(a, b string) bool {
 	if rb, err := filepath.EvalSymlinks(bb); err == nil {
 		bb = rb
 	}
-	return aa == bb
+	if aa == bb {
+		return true
+	}
+	// A new file may live under a symlinked directory before either
+	// spelling of the file exists.
+	if filepath.Base(aa) == filepath.Base(bb) && filepath.Dir(aa) != aa && filepath.Dir(bb) != bb {
+		return samePath(filepath.Dir(aa), filepath.Dir(bb))
+	}
+	return false
 }
 
 func exists(path string) bool {
@@ -204,14 +219,68 @@ func exists(path string) bool {
 	return err == nil
 }
 
+func directoryOutput(kind, path string) bool {
+	extKind := store.KindFromPath(path)
+	switch kind {
+	case config.Parquet:
+		return extKind != config.Parquet
+	case config.CSV, config.JSON, config.JSONL:
+		return extKind != config.CSV && extKind != config.JSON && extKind != config.JSONL
+	}
+	return false
+}
+
+// CheckReportPath guards files a run reads or writes, including per-table
+// outputs and the sidecars SQLite may create or remove during a run.
+func CheckReportPath(report, configPath string, cfg *config.Config, getenv func(string) string) error {
+	paths := []string{configPath}
+	for name := range cfg.Wordlists {
+		paths = append(paths, cfg.WordlistPath(name))
+	}
+	for _, item := range []struct {
+		ep     config.Endpoint
+		prefix string
+	}{
+		{cfg.Source, "PSEUDONOM_SOURCE"},
+		{cfg.Output, "PSEUDONOM_OUTPUT"},
+		{cfg.Target, "PSEUDONOM_TARGET"},
+	} {
+		if !config.IsFile(item.ep.Type) {
+			continue
+		}
+		path := getenv(item.ep.EnvPrefix(item.prefix) + "_PATH")
+		if path == "" {
+			path = item.ep.Path
+		}
+		if path == "" {
+			continue
+		}
+		paths = append(paths, path)
+		if item.ep.Type == config.SQLite {
+			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+				paths = append(paths, path+suffix)
+			}
+		}
+		if item.prefix == "PSEUDONOM_OUTPUT" && directoryOutput(item.ep.Type, path) {
+			sink := store.FileSink{Path: path, Kind: item.ep.Type, Multi: true}
+			for _, tbl := range cfg.Tables {
+				paths = append(paths, sink.TargetPath(tbl.Name))
+			}
+		}
+	}
+	for _, path := range paths {
+		if samePath(report, path) {
+			return fmt.Errorf("the report path conflicts with a file used by the run")
+		}
+	}
+	return nil
+}
+
 // fileTarget decides whether a file output is one file or a directory of
 // files, and refuses to overwrite anything unless if_exists allows it.
 func fileTarget(cfg *config.Config, out, src store.Conn) (multi bool, err error) {
-	ext := strings.ToLower(filepath.Ext(out.Path))
-	single := ext == ".csv" || ext == ".json" || ext == ".jsonl" || ext == ".ndjson" || ext == ".tsv" || ext == ".txt"
-	if !single {
-		multi = true
-	} else if len(cfg.Tables) > 1 {
+	multi = directoryOutput(cfg.Output.Type, out.Path)
+	if !multi && len(cfg.Tables) > 1 {
 		return false, fmt.Errorf("the output path %s is a single file but %d tables are configured: give a directory instead", out.Path, len(cfg.Tables))
 	}
 	sink := store.FileSink{Kind: cfg.Output.Type, Path: out.Path, Multi: multi}
@@ -304,7 +373,24 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 		}
 	}
 
-	if ps, ok := src.(*store.ParquetSource); ok {
+	records, isRecords := store.AsRecords(src)
+	if ps, ok := src.(*store.ParquetSource); ok && cfg.Output.Type != config.Parquet {
+		switch {
+		case isRecords:
+		case cfg.Output.Type == config.JSON || cfg.Output.Type == config.JSONL:
+			// Read as records, so a struct stays an object in JSON.
+			records, isRecords = ps, true
+		default:
+			// Any other output reads the file as ordinary rows.
+			if src, err = ps.Portable(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if ps, ok := src.(*store.ParquetSource); ok && cfg.Output.Type == config.Parquet {
+		if ps.Nested() {
+			return nil, store.ErrParquetNotRewritable
+		}
 		tbl := cfg.Tables[0]
 		fields, err := ps.Columns(ctx, tbl.Name)
 		if err != nil {
@@ -346,8 +432,13 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 		finish(rep, eng, start)
 		return rep, nil
 	}
-	if js, ok := src.(*store.JSONSource); ok {
-		if err := runJSON(ctx, cfg, js, eng, srcConn, outConn, opts, rep); err != nil {
+	if isRecords {
+		js := records
+		run := runJSON
+		if cfg.Output.Type != config.JSON && cfg.Output.Type != config.JSONL {
+			run = runJSONTable
+		}
+		if err := run(ctx, cfg, js, eng, srcConn, outConn, opts, rep); err != nil {
 			return nil, err
 		}
 		rep.Collisions = eng.Collisions
@@ -355,42 +446,9 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 		return rep, nil
 	}
 
-	var sink store.Sink = nullSink{}
-	var fileSink *store.FileSink
-	switch {
-	case opts.DryRun:
-	case cfg.Output.Type == config.CSV || cfg.Output.Type == config.JSON || cfg.Output.Type == config.JSONL:
-		multi, err := fileTarget(cfg, outConn, srcConn)
-		if err != nil {
-			return nil, err
-		}
-		fileSink = &store.FileSink{Kind: cfg.Output.Type, Path: outConn.Path, Multi: multi}
-		if cs, ok := src.(*store.CSVSource); ok {
-			fileSink.Delim, fileSink.CRLF, fileSink.BOM = cs.Delim, cs.CRLF, cs.BOM
-		}
-		sink = fileSink
-	default:
-		if outConn.Type == config.SQLite {
-			if config.IsFile(srcConn.Type) && samePath(outConn.Path, srcConn.Path) {
-				return nil, fmt.Errorf("the output %s is the source file: writing there would destroy the original", outConn.Path)
-			}
-			if exists(outConn.Path) {
-				switch cfg.Output.IfExists {
-				case "replace":
-					for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-						os.Remove(outConn.Path + suffix)
-					}
-				case "append":
-				default:
-					return nil, fmt.Errorf("the output file %s already exists: set output.if_exists to replace or append", outConn.Path)
-				}
-			}
-		}
-		s, err := store.OpenSQLSink(ctx, outConn, cfg.Output.IfExists)
-		if err != nil {
-			return nil, fmt.Errorf("opening the output: %w", err)
-		}
-		sink = s
+	sink, target, err := openSink(ctx, cfg, src, srcConn, outConn, opts.DryRun)
+	if err != nil {
+		return nil, err
 	}
 	defer sink.Close()
 
@@ -452,6 +510,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 			ddl = ss.DDL(ctx, name)
 		}
 		total, _ := src.Count(ctx, name)
+		setParquetColumns(sink, tbl, outCols)
 		if err := sink.Begin(ctx, tbl.Name, outCols, ddl); err != nil {
 			return nil, err
 		}
@@ -476,13 +535,89 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) (*Report, error)
 			opts.Progress(tbl.Name, rows, rows)
 		}
 		tr2 := TableReport{Name: tbl.Name, Rows: rows, Columns: tr.Stats, Dropped: p.dropped, KeptUnlisted: p.kept}
-		if fileSink != nil {
-			tr2.Output = fileSink.TargetPath(tbl.Name)
+		if target != nil {
+			tr2.Output = target(tbl.Name)
 		}
 		rep.Tables = append(rep.Tables, tr2)
 	}
 	finish(rep, eng, start)
 	return rep, nil
+}
+
+// openSink opens the output of a copy run. target, when not nil, names the
+// file a table is written to.
+func openSink(ctx context.Context, cfg *config.Config, src store.Source, srcConn, outConn store.Conn, dry bool) (sink store.Sink, target func(string) string, err error) {
+	switch {
+	case dry:
+		return nullSink{}, nil, nil
+	case cfg.Output.Type == config.CSV || cfg.Output.Type == config.JSON || cfg.Output.Type == config.JSONL:
+		multi, err := fileTarget(cfg, outConn, srcConn)
+		if err != nil {
+			return nil, nil, err
+		}
+		fs := &store.FileSink{Kind: cfg.Output.Type, Path: outConn.Path, Multi: multi}
+		if cs, ok := src.(*store.CSVSource); ok {
+			fs.Delim, fs.CRLF, fs.BOM = cs.Delim, cs.CRLF, cs.BOM
+		}
+		return fs, fs.TargetPath, nil
+	case cfg.Output.Type == config.Parquet:
+		ps, err := store.NewParquetSink(outConn.Path, cfg.Output.IfExists, srcConn.Type)
+		if err != nil {
+			return nil, nil, err
+		}
+		ps.Multi = directoryOutput(config.Parquet, outConn.Path)
+		if !ps.Multi && len(cfg.Tables) > 1 {
+			return nil, nil, fmt.Errorf("the output path %s is a single file but %d tables are configured: give a directory instead", outConn.Path, len(cfg.Tables))
+		}
+		for _, t := range cfg.Tables {
+			p := ps.TargetPath(t.Name)
+			if config.IsFile(srcConn.Type) && samePath(p, srcConn.Path) {
+				return nil, nil, fmt.Errorf("the output %s is the source file: writing there would destroy the original", p)
+			}
+			if exists(p) && cfg.Output.IfExists != "replace" {
+				return nil, nil, fmt.Errorf("the output file %s already exists: set output.if_exists to replace to overwrite it", p)
+			}
+		}
+		return ps, ps.TargetPath, nil
+	}
+	if outConn.Type == config.SQLite {
+		if config.IsFile(srcConn.Type) && samePath(outConn.Path, srcConn.Path) {
+			return nil, nil, fmt.Errorf("the output %s is the source file: writing there would destroy the original", outConn.Path)
+		}
+		if exists(outConn.Path) {
+			switch cfg.Output.IfExists {
+			case "replace":
+				for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+					os.Remove(outConn.Path + suffix)
+				}
+			case "append":
+			default:
+				return nil, nil, fmt.Errorf("the output file %s already exists: set output.if_exists to replace or append", outConn.Path)
+			}
+		}
+	}
+	s, err := store.OpenSQLSink(ctx, outConn, cfg.Output.IfExists)
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening the output: %w", err)
+	}
+	return s, nil, nil
+}
+
+// setParquetColumns hands a Parquet output the configured column types and
+// patterns of the table it is about to write.
+func setParquetColumns(sink store.Sink, tbl config.Table, cols []store.Column) {
+	ps, ok := sink.(*store.ParquetSink)
+	if !ok {
+		return
+	}
+	types, patterns := map[string]string{}, map[string]string{}
+	for _, c := range tbl.Columns {
+		if c.ParquetType != "" {
+			types[c.Name] = c.ParquetType
+		}
+		patterns[c.Name] = c.Pattern
+	}
+	ps.SetColumnOptions(types, patterns)
 }
 
 func finish(rep *Report, eng *engine.Engine, start time.Time) {
@@ -510,7 +645,7 @@ func unchangedWarnings(table string, cols []ColStat, min int64) []string {
 	return out
 }
 
-func runJSON(ctx context.Context, cfg *config.Config, js *store.JSONSource, eng *engine.Engine, srcConn, outConn store.Conn, opts Options, rep *Report) error {
+func runJSON(ctx context.Context, cfg *config.Config, js store.RecordSource, eng *engine.Engine, srcConn, outConn store.Conn, opts Options, rep *Report) error {
 	start := time.Now()
 	tbl := cfg.Tables[0]
 	if len(cfg.Tables) != 1 {
@@ -586,6 +721,162 @@ func runJSON(ctx context.Context, cfg *config.Config, js *store.JSONSource, eng 
 		opts.Progress(tbl.Name, rows, rows)
 	}
 	rep.Tables = append(rep.Tables, TableReport{Name: tbl.Name, Rows: rows, Output: outConn.Path, Columns: tr.ColStats()})
+	finish(rep, eng, start)
+	return nil
+}
+
+// jsonMaxColumns bounds the columns a flattened JSON source may produce:
+// 4096, or PSEUDONOM_JSON_MAX_COLUMNS (at most 65536).
+func jsonMaxColumns(getenv func(string) string) (int, error) {
+	v := ""
+	if getenv != nil {
+		v = getenv("PSEUDONOM_JSON_MAX_COLUMNS")
+	}
+	if v == "" {
+		return 4096, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65536 {
+		return 0, fmt.Errorf("PSEUDONOM_JSON_MAX_COLUMNS must be a whole number from 1 to 65536")
+	}
+	return n, nil
+}
+
+// runJSONTable writes a JSON or JSON Lines source to a table output: each
+// record is sanitized as a tree, exactly as for a JSON output, and then
+// flattened into one row (see store.Flatten).
+func runJSONTable(ctx context.Context, cfg *config.Config, js store.RecordSource, eng *engine.Engine, srcConn, outConn store.Conn, opts Options, rep *Report) error {
+	start := time.Now()
+	if len(cfg.Tables) != 1 {
+		return fmt.Errorf("a JSON source holds one table; the config lists %d", len(cfg.Tables))
+	}
+	tbl := cfg.Tables[0]
+	tr := NewJSONTransformer(eng, tbl, cfg.UnknownColumnPolicy())
+	configured := map[string]bool{}
+	for _, c := range tbl.Columns {
+		configured[c.Name] = true
+	}
+	drop := cfg.UnknownColumnPolicy() == "drop"
+
+	// The columns are every name any record flattens to, in first-seen
+	// order. Values the policy drops never become columns. A name must
+	// always come from the same keys, or two fields would share a column.
+	index := map[string]int{}
+	keys := map[string]string{}
+	var cols []store.Column
+	var n int64
+	// A nested Parquet file has a schema: its columns come from there, so
+	// a null struct is NULL cells and every column keeps its type.
+	var flat []store.FlatColumn
+	if fs, ok := js.(interface{ FlatColumns() []store.FlatColumn }); ok {
+		for _, c := range fs.FlatColumns() {
+			if drop && !configured[c.Name] && !c.JSON {
+				continue
+			}
+			flat = append(flat, c)
+			cols = append(cols, c.Column)
+		}
+	}
+	maxCols, err := jsonMaxColumns(opts.Getenv)
+	if err != nil {
+		return err
+	}
+	discover := js.Records
+	if flat != nil {
+		discover = func(context.Context, int, func(any) error) error { return nil }
+	}
+	err = discover(ctx, 0, func(rec any) error {
+		n++
+		err := store.Flatten(rec, func(c store.FlatCell) error {
+			if k, ok := keys[c.Name]; ok && k != c.Key {
+				return fmt.Errorf("record %d: two different keys flatten to the same column name; rename one in the source", n)
+			}
+			keys[c.Name] = c.Key
+			if drop && !configured[c.Name] && !c.Array {
+				return nil
+			}
+			if _, ok := index[c.Name]; !ok {
+				if len(cols) >= maxCols {
+					return fmt.Errorf("the records flatten to more than %d columns (raise PSEUDONOM_JSON_MAX_COLUMNS to allow more)", maxCols)
+				}
+				index[c.Name] = len(cols)
+				cols = append(cols, store.Column{Name: c.Name, Type: "TEXT", Nullable: true})
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("record %d: %w", n, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return fmt.Errorf("table %s: the records have no values to write", tbl.Name)
+	}
+	if tr.NeedsLearning() {
+		if err := js.Records(ctx, 0, func(rec any) error { tr.Learn(rec); return nil }); err != nil {
+			return err
+		}
+	}
+	sink, target, err := openSink(ctx, cfg, js, srcConn, outConn, opts.DryRun)
+	if err != nil {
+		return err
+	}
+	defer sink.Close()
+	setParquetColumns(sink, tbl, cols)
+	if err := sink.Begin(ctx, tbl.Name, cols, nil); err != nil {
+		return err
+	}
+	var rows int64
+	err = js.Records(ctx, 0, func(rec any) error {
+		if err := tr.Apply(rec); err != nil {
+			return fmt.Errorf("record %d: %w", rows+1, err)
+		}
+		var row []any
+		var err error
+		if flat != nil {
+			row, err = store.FlattenBy(rec, flat)
+		} else {
+			row = make([]any, len(cols))
+			err = store.Flatten(rec, func(c store.FlatCell) error {
+				i, ok := index[c.Name]
+				if keys[c.Name] != c.Key || (!ok && !(drop && !configured[c.Name])) {
+					return fmt.Errorf("record %d changed while it was being read", rows+1)
+				}
+				if ok {
+					row[i] = c.Value
+				}
+				return nil
+			})
+		}
+		if err != nil {
+			return err
+		}
+		if err := sink.Write(row); err != nil {
+			return fmt.Errorf("record %d: %w", rows+1, err)
+		}
+		rows++
+		if opts.Progress != nil && rows%5000 == 0 {
+			opts.Progress(tbl.Name, rows, -1)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := sink.End(); err != nil {
+		return fmt.Errorf("table %s: %w", tbl.Name, err)
+	}
+	if opts.Progress != nil {
+		opts.Progress(tbl.Name, rows, rows)
+	}
+	t := TableReport{Name: tbl.Name, Rows: rows, Columns: tr.ColStats()}
+	if target != nil {
+		t.Output = target(tbl.Name)
+	}
+	rep.Tables = append(rep.Tables, t)
 	finish(rep, eng, start)
 	return nil
 }

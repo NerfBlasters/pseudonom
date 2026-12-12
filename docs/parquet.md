@@ -1,6 +1,6 @@
 # Processing Parquet files
 
-Build the CLI from this checkout with `go build -o ./pseudonom ./cmd/pseudonom`. Use one local Parquet file as the source and a separate Parquet file as the destination. The default destination has a separate `.sanitized.parquet` name. Review every suggested policy before writing customer data.
+Build the CLI from this checkout with `go build -o ./pseudonom ./cmd/pseudonom`. A Parquet file can be the source, the output, or both. Parquet to Parquet keeps the source schema (below). Any other source can be written to Parquet with a new schema (see [Writing Parquet from other formats](#writing-parquet-from-other-formats)), and a Parquet source can be written to any other output (see [Converting between formats](../README.md#converting-between-formats)). The default destination has a separate `.sanitized.parquet` name. Review every suggested policy before writing customer data.
 
 ```sh
 ./pseudonom scan --path customers.parquet > customers.yaml
@@ -12,7 +12,7 @@ Set `PSEUDONOM_KEY` as for other sources to reuse a mapping key. The local UI al
 
 ## Fields and mappings
 
-The table planner aligns policies to leaf columns. Use a dotted path such as `contact.email` for a field inside a struct. The default unknown-column policy fails the run. The existing keep and drop policies also apply. Dropping every child removes the enclosing group. A collision between dotted paths fails inspection. The engine shares state across row groups and performs its usual learning pass for related names and identities.
+The table planner aligns policies to leaf columns. Use a dotted path such as `contact.email` for a field inside a struct. When a conversion reads the file as JSON-shaped records, each field name must be nonempty and free of literal dots or `[]` so every policy path identifies one field. The default unknown-column policy fails the run. The existing keep and drop policies also apply. Dropping every child removes the enclosing group. A collision between dotted paths fails inspection. The engine shares state across row groups and performs its usual learning pass for related names and identities.
 
 | Field | Available operations |
 | --- | --- |
@@ -22,7 +22,45 @@ The table planner aligns policies to leaf columns. Use a dotted path such as `co
 | Boolean, float, double, binary, fixed-length binary, decimal, time, UUID, enum and annotated JSON | Keep the original physical value and logical type, or drop the field. An incompatible transformation fails. |
 | Optional leaf | The null policy can clear the value. Existing nulls and absent parent structs retain their definition levels. |
 
-Supported compression is uncompressed, Snappy, GZIP and Zstandard. Dictionary-encoded input is decoded before transformation. Repeated fields, lists, maps, INT96 timestamps, external chunks, encrypted files and unsupported annotations are refused. A file can use a supported codec and still exceed a resource limit.
+Supported compression is uncompressed, Snappy, GZIP and Zstandard. Dictionary-encoded input is decoded before transformation. External chunks, encrypted files and unsupported annotations are refused. A file can use a supported codec and still exceed a resource limit.
+
+Lists, maps, other repeated fields and legacy INT96 timestamps can be read and written to any output except Parquet (see the next section); Parquet to Parquet refuses them, because the rewriter keeps each original physical value and cannot reproduce repeated levels.
+
+## Lists, maps and INT96
+
+A file with a list, a map or any other repeated field is read as a stream of records, the same way as a JSON source:
+
+- A struct is an object, and a list is an array. Both the standard three-level LIST layout and the legacy two-level layouts are read.
+- A map is an array of `{"key": …, "value": …}` objects, so map keys never become column names or config paths.
+- Patterns use JSON paths: `contact.email`, `tags[]`, `items[].sku`, `attrs[].key`, `attrs[].value`. `pseudonom scan` lists them.
+- Written as JSON or JSON Lines, the nesting is kept.
+- Written as CSV or to a database, the columns come from the schema:
+  - A scalar outside any list is a dotted column with its type, as for a file without lists. A null struct gives NULLs, so it looks the same as a struct whose fields are all null; JSON outputs keep the difference.
+  - Each list, map or repeated field is one column holding the sanitized value as JSON text.
+- Two fields that resolve to the same path, or to the same column name, are refused at open.
+
+An INT96 value is read as a wall-clock timestamp with nanoseconds and no zone, as Spark and Hive write it and as PyArrow reads it.
+
+To bound memory, a row group may hold at most 4,194,304 list and map elements across all its repeated columns. One row can hold all of them, and the whole row is decoded at once.
+
+## Writing Parquet from other formats
+
+For CSV, JSON and database sources, Pseudonom builds a new Parquet schema from the source column types and any configured overrides.
+
+- SQL integer widths and signedness, booleans, floats, dates, times, timestamps, UUIDs, JSON and binary keep typed representations. Unknown declared types become UTF-8 strings.
+- Declared decimals keep their precision (up to 76 digits) and scale. An unconstrained NUMERIC/DECIMAL becomes a string, so no digit is lost.
+- SQLite may return an integer, text or a REAL for a decimal column. For a REAL, Pseudonom uses the shortest decimal spelling that round-trips to the stored float. That spelling must fit the declared precision and scale. Digits SQLite already rounded away cannot be recovered.
+- Timestamps:
+  - A local (wall-clock) timestamp keeps its fields, and a zoned timestamp keeps its instant in UTC.
+  - SQL Server `datetime2` and `datetimeoffset` use microseconds, which cover their whole calendar range. An explicit `(7)` declaration, or the `timestamp_ns_local` / `timestamp_ns_utc` override, keeps the seventh fractional digit within the nanosecond range (about 1678–2262).
+  - SQLite DATETIME text with a zone is converted to UTC wall-clock fields.
+  - Excess precision fails rather than being rounded.
+- CSV and JSON columns carry no type, so they become nullable strings unless the config sets `parquet_type` on the column. For example: `int64`, `double`, `bool`, `date`, `timestamp_ms_utc`, `decimal(12,2)`, `uuid`, `json` or `string`.
+- A value that does not fit its column's type stops the run. The error names the column and the pattern, never the value.
+- Column names are written as they are; when they come from JSON keys they can themselves identify people.
+- A table has at most 256 columns, and a file at most 4,096 row groups and 65,536 column chunks.
+- Page statistics and bounds are not written. Publication is the same as for Parquet to Parquet: a private temporary file, validation, then an atomic link or rename.
+- `if_exists` is `fail` or `replace`. A multi-table source writes a directory with one file per table; with `replace`, an earlier table stays published if a later one fails. Parquet cannot be appended to.
 
 ## Metadata and publication
 
@@ -67,7 +105,7 @@ The independent review also measured an 8.5-million-row, single-integer scramble
 
 ## Dependency and review
 
-Build with Go 1.27.4 or later. The implementation uses Apache-2.0-licensed parquet-go v0.33.1 through its low-level row API. The Go implementation fits the existing binary distribution. The reader uses local handles and explicit codec limits. Upstream supports its latest release only. Updates require repeating schema, privacy, resource and malformed-input tests. See the [upstream module](https://pkg.go.dev/github.com/parquet-go/parquet-go@v0.33.1) and its [security policy](https://github.com/parquet-go/parquet-go/security/policy).
+Build with Go 1.27.5 or later. The implementation uses Apache-2.0-licensed parquet-go v0.33.1 through its low-level row API. The Go implementation fits the existing binary distribution. The reader uses local handles and explicit codec limits. Upstream supports its latest release only. Updates require repeating schema, privacy, resource and malformed-input tests. See the [upstream module](https://pkg.go.dev/github.com/parquet-go/parquet-go@v0.33.1) and its [security policy](https://github.com/parquet-go/parquet-go/security/policy).
 
 
 Run the optional independent interoperability check with a built binary and a Python environment containing PyArrow. It generates its own temporary fixture covering decimal scale, unsigned integers, fixed-length binary, dates, UTC timestamps, time of day, nulls and repeated identities.

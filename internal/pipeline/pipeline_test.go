@@ -315,10 +315,6 @@ func TestJSONNested(t *testing.T) {
 	if _, err := Run(context.Background(), cfg, Options{Getenv: env(nil)}); err == nil || !strings.Contains(err.Error(), "referrer") {
 		t.Errorf("unknown path: %v", err)
 	}
-	cfg.Output.Type = "csv"
-	if err := cfg.Validate(); err == nil {
-		t.Errorf("a JSON source must not be writable as CSV")
-	}
 }
 
 func TestKeyHandling(t *testing.T) {
@@ -894,5 +890,23 @@ func TestSampleHonoursUnknownColumnPolicy(t *testing.T) {
 	res, err = Sample(ctx, src, cfg, eng, 10)
 	if err != nil || len(res.Tables[0].Unlisted) != 1 || *res.Tables[0].After[0][1] != "078-05-1120" {
 		t.Errorf("keep: %v %+v", err, res)
+	}
+}
+
+func TestReportProtectsRelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := csvConfig(filepath.Join(dir, "source.csv"), filepath.Join(dir, "by-table"))
+	cfg.Dir = dir
+	cfg.Wordlists = map[string]string{"given": "given.txt"}
+	cfg.Source.Type = config.SQLite
+	paths := []string{filepath.Join(dir, "by-table", cfg.Tables[0].Name+".csv"), cfg.Source.Path + "-wal", cfg.WordlistPath("given")}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err == nil {
+		paths = append(paths, filepath.Join(alias, "by-table", cfg.Tables[0].Name+".csv"))
+	}
+	for _, p := range paths {
+		if err := CheckReportPath(p, filepath.Join(dir, "config.yaml"), cfg, env(nil)); err == nil {
+			t.Errorf("allowed report at %s", p)
+		}
 	}
 }

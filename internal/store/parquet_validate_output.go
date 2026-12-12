@@ -80,7 +80,7 @@ func validateParquetOutput(ctx context.Context, f *os.File, w *pq.Writer, expect
 			if off < 4 || off > start || d.TotalCompressedSize < 0 || d.TotalCompressedSize > start-off || d.NumValues != g.NumRows || d.Type != leaves[i].kind || !slices.Equal([]string(d.PathInSchema), leaves[i].path) {
 				return errOutputLayout
 			}
-			if e := inspectPages(ctx, f, d, off, scratch, &pages, maxParquetPageBytes); e != nil {
+			if e := inspectPages(ctx, f, d, off, scratch, &pages, maxParquetPageBytes, false); e != nil {
 				return e
 			}
 		}

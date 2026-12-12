@@ -131,6 +131,9 @@ type Column struct {
 	// group "shipping"). Columns with the same group see each other.
 	Group   string            `yaml:"group,omitempty" json:"group,omitempty"`
 	Options map[string]string `yaml:"options,omitempty" json:"options,omitempty"`
+	// ParquetType sets the column's type in a Parquet output, for sources
+	// whose columns carry no type (CSV, JSON). Without it they are strings.
+	ParquetType string `yaml:"parquet_type,omitempty" json:"parquet_type,omitempty"`
 }
 
 // EnvPrefix returns the environment variable prefix for the endpoint.
@@ -226,15 +229,11 @@ func (c *Config) Validate() error {
 	if !kinds[c.Output.Type] {
 		return fmt.Errorf("config: output.type %q is not one of %s", c.Output.Type, kindList())
 	}
-	if c.Source.Type == Parquet || c.Output.Type == Parquet {
-		if c.Source.Type != Parquet || c.Output.Type != Parquet || len(c.Tables) != 1 || c.Output.IfExists == "append" {
-			return fmt.Errorf("Parquet requires one Parquet source and output table with fail or replace policy")
-		}
+	if c.Source.Type == Parquet && len(c.Tables) != 1 {
+		return fmt.Errorf("config: a Parquet source holds one table; the config lists %d", len(c.Tables))
 	}
-	srcJSON := c.Source.Type == JSON || c.Source.Type == JSONL
-	outJSON := c.Output.Type == JSON || c.Output.Type == JSONL
-	if srcJSON && !outJSON {
-		return fmt.Errorf("config: a %s source is a document tree and can only be written as json or jsonl, not %s", c.Source.Type, c.Output.Type)
+	if c.Output.Type == Parquet && c.Output.IfExists == "append" {
+		return fmt.Errorf("config: a Parquet output cannot be appended to: use if_exists fail or replace")
 	}
 	switch c.Output.IfExists {
 	case "", "fail", "replace", "append":

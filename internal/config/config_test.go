@@ -55,7 +55,7 @@ func TestValidate(t *testing.T) {
 		"no tables":        func(c *Config) { c.Tables = nil },
 		"if_exists":        func(c *Config) { c.Output.IfExists = "clobber" },
 		"date_anchor":      func(c *Config) { c.Tables[0].DateAnchor = []string{"nope"} },
-		"json to csv":      func(c *Config) { c.Source.Type = JSON },
+		"parquet append":   func(c *Config) { c.Output.Type = Parquet; c.Output.IfExists = "append" },
 	} {
 		c := base()
 		mutate(c)

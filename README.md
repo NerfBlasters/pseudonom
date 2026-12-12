@@ -19,8 +19,9 @@ original's **shape** and **relationships**:
 | `4111 1111 1111 1111` | `4111 1156 2359 9655` (same issuer, still passes the Luhn check) |
 | `María O'Brien-Smith` | same length, accent, apostrophe and hyphen |
 
-It reads Parquet, CSV, JSON / JSON Lines, SQLite, PostgreSQL, MySQL / MariaDB and SQL
-Server. It is one static binary with no runtime dependencies.
+It reads and writes Parquet, CSV, JSON / JSON Lines, SQLite, PostgreSQL, MySQL / MariaDB
+and SQL Server, in any combination: the output need not be the same format as
+the source. It is one static binary with no runtime dependencies.
 
 See [Processing Parquet files](docs/parquet.md) for supported schemas, resource limits, privacy measurements and isolation requirements.
 
@@ -152,9 +153,9 @@ with their nearest neighbours in the document, so each element of an
 ```yaml
 version: 1
 source:
-  type: postgres            # csv, json, jsonl, sqlite, mysql, postgres, mssql
+  type: postgres            # parquet, csv, json, jsonl, sqlite, mysql, postgres, mssql
 output:
-  type: sqlite
+  type: sqlite              # any of the same; it need not match the source
   path: sanitized.sqlite
   if_exists: fail           # fail (default), replace, append
 options:
@@ -412,10 +413,48 @@ over the source file, and refuses to overwrite existing output unless
 | Output | Behaviour |
 | --- | --- |
 | `csv`, `json`, `jsonl` | One file, or a directory with one file per table. A CSV source's delimiter, line endings and BOM are kept. |
+| `parquet` | One file (a `.parquet` path), or a directory with one file per table. A new typed schema is written; see [Processing Parquet files](docs/parquet.md). `if_exists` is `fail` or `replace`; Parquet cannot be appended to. |
 | `sqlite` | Creates the file and tables. From a SQLite source, tables and indexes are recreated from the original definitions. |
 | `postgres`, `mysql`, `mssql` | Inserts into tables that **already exist**: create the schema first, with your migrations. List tables in an order that satisfies foreign keys. |
 
-A JSON source is a document tree and can be written as `json` or `jsonl`.
+### Converting between formats
+
+Any source can be written to any output. What changes on the way:
+
+- **A JSON or JSON Lines source** written to anything other than JSON becomes
+  one row per record. Nested keys are joined with `.` (`customer.email`), so
+  the column names are the same paths the config already uses; an array is one
+  column holding the (sanitized) array as JSON text. Every record must be an
+  object. Every JSON input requires unique, nonempty object keys. Literal dots
+  and `[]` in keys are reserved for nested paths. Scalar records are rejected.
+  Table conversion allows up to 4,096 columns (`PSEUDONOM_JSON_MAX_COLUMNS` raises
+  the limit, up to 65,536). Records are sanitized as trees
+  first, exactly as for a JSON output, so array paths like `orders[].zip`
+  still work. Values are written as text.
+- **A Parquet file with lists or maps** is read as records, like JSON: nesting
+  is kept in JSON outputs, and in other outputs each list or map is one column
+  of JSON text. Patterns use paths such as `tags[]` and `items[].sku`; see
+  [Processing Parquet files](docs/parquet.md#lists-maps-and-int96).
+- **A Parquet source** written to another format gives exact values: decimals
+  as exact decimal text (never through a float), UUIDs in their usual
+  `8-4-4-4-12` form, times of day as `15:04:05`, 64-bit unsigned integers as
+  exact numbers, and binary as `0x…` hex in CSV and JSON. A timestamp marked as
+  an instant is written in UTC with a `Z`; a wall-clock timestamp is written
+  without a zone, and so is a legacy INT96 timestamp. A struct field is a
+  dotted column (`contact.email`); in JSON outputs it stays an object.
+- **CSV and JSON sources have no column types.** Written to Parquet, every
+  column is a nullable string unless the config gives it a type:
+
+  ```yaml
+  columns:
+    - {name: id, pattern: keep, parquet_type: int64}
+    - {name: amount, pattern: keep, parquet_type: "decimal(12,2)"}
+  ```
+
+  A value that does not fit the declared type stops the run.
+- **SQLite rounds numbers with more than 15 significant digits** in a numeric
+  column. A new SQLite table stores such decimals as `TEXT`; writing one into
+  an existing numeric column is refused rather than silently rounded.
 
 ## The web UI and security
 
@@ -572,6 +611,10 @@ What to expect on your own data:
 - **Memory** grows with the number of distinct emails, usernames and names;
   see [Performance](#performance). Tested to three million rows, not beyond.
 - **JSON keys containing `.`** or ending in `[]` cannot be addressed.
+- **Database errors are shortened.** When an output database refuses rows,
+  the run reports the error code (and, for PostgreSQL, the constraint, table
+  and column names) but not the server's message, which can quote the
+  rejected value. Look the code up, or check the database's own log.
 
 ## Development
 
